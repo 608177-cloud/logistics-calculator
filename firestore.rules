@@ -1,0 +1,10 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Streamlit 版由伺服器端（服務帳戶）存取資料庫，不需要開放瀏覽器直連。
+    // 全部拒絕可避免有人用網頁金鑰直接讀寫資料。
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
