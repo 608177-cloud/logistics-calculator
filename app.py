@@ -1,1042 +1,1752 @@
 # -*- coding: utf-8 -*-
-"""日翊大肚倉醫藥配送系統（Streamlit 版）
+# 醫藥配送彙整表 - 多人即時雲端同步系統 (Python Streamlit 單一檔案完整版)
 
-功能與原 React 版相同：登入權限、運務士專區（時間箱數／拍照／簽名）、配送彙整表、手輸專區、
-查詢區（含照片與簽名查詢下載）、車輛與排程設定（新增專車詢問開始日期）、雲端多人同步。
-"""
-from __future__ import annotations
-
+import base64
 import copy
-import hashlib
-import hmac
 import io
+import json
+import math
+import os
+import re
+import sqlite3
 import time
-import uuid
-import zipfile
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
+import openpyxl
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
 import pandas as pd
+from PIL import Image, ImageDraw, ImageFont
+import requests
 import streamlit as st
 import streamlit.components.v1 as components
 
-from core import logic as L
-from core import media as M
-from core.store import make_store
+try:
+    from pypdf import PdfReader
+except Exception:
+    PdfReader = None
 
-st.set_page_config(page_title="日翊大肚倉醫藥配送", page_icon="🚚", layout="wide", initial_sidebar_state="collapsed")
+# ==========================================
+# 常數與預設資料定義
+# ==========================================
+TZ_TAIPEI = ZoneInfo("Asia/Taipei")
+WAREHOUSES = ["大樹", "佑全", "正光"]
+BASE_DISTRIBUTORS = ["創新", "峻富", "華碩"]
+LOGIN_IDENTITIES = ["日翊", "正光", "大樹", "佑全"]
+ADMIN_IDENTITY = "日翊"
+ADMIN_PASSWORD = "888"
+VEHICLE_PASSWORD_BASE = {
+    "正光": {"normal": 111, "gdp": 211},
+    "大樹": {"normal": 311, "gdp": 411},
+    "佑全": {"normal": 511, "gdp": 611},
+}
+CN_NUM = ["一", "二", "三", "四", "五", "六", "七", "八", "九"]
+WEEKDAY_MAP = ["週日", "週一", "週二", "週三", "週四", "週五", "週六"]
 
-SIGNATURE_PAD = components.declare_component(
-    "signature_pad", path=__import__("os").path.join(__import__("os").path.dirname(__file__), "components", "signature_pad"))
+DEFAULT_SUMMARY_HEADERS = {
+    "routeNo": "路線",
+    "vehicleType": "車型",
+    "distributor": "配送商",
+    "capacity": "車型箱數",
+    "actualBoxes": "實際箱數",
+    "loadRate": "裝載率",
+    "firstStoreTime": "首店時間",
+    "lastStoreTime": "末店時間",
+    "workDuration": "作業工時",
+    "stackingDuration": "疊貨工時",
+    "toFirstStoreDuration": "至第一店時間",
+    "toXiushuiDuration": "至秀水時間",
+    "xiushuiToFirstDuration": "秀水至第一店時間",
+    "returnDaduDuration": "返回大肚倉",
+    "unloadingDuration": "下貨工時",
+    "totalDuration": "合計工時",
+    "mileage": "里程",
+    "freight": "運費",
+}
+SUMMARY_HEADER_KEYS = list(DEFAULT_SUMMARY_HEADERS.keys())
 
-CSS = """
-<style>
-.block-container { padding-top: 1.2rem; padding-bottom: 4rem; max-width: 1400px; }
-div[data-testid="stTextInput"] input, div[data-testid="stNumberInput"] input,
-div[data-testid="stDateInput"] input, div[data-baseweb="select"] > div { min-height: 50px; font-size: 18px; }
-div.stButton > button, div[data-testid="stFormSubmitButton"] > button, div.stDownloadButton > button {
-  min-height: 52px; font-size: 18px; font-weight: 800; border-radius: 14px; }
-div[data-testid="stCameraInput"] button { min-height: 52px; }
-.chip { display:inline-block; padding:4px 12px; border-radius:999px; font-weight:700; font-size:14px; margin-right:6px; }
-.chip-n { background:#fef3c7; color:#92400e; } .chip-g { background:#e0f2fe; color:#075985; }
-.chip-ok { background:#d1fae5; color:#065f46; } .chip-warn { background:#ffe4e6; color:#9f1239; }
-.sec { background:#1e293b; color:#fff; padding:10px 16px; border-radius:14px; font-size:20px; font-weight:800; margin:18px 0 10px; }
-.sec-n { background:#b45309; } .sec-g { background:#0369a1; }
-.big { font-size:20px; font-weight:800; }
-.note { color:#64748b; font-size:13px; }
-</style>
-"""
-st.markdown(CSS, unsafe_allow_html=True)
+LOCATION_NODES = {
+    "DADU": {"label": "大肚倉", "lat": 24.1502, "lng": 120.5435, "keywords": ["大肚倉", "大肚"]},
+    "XIUSHUI": {"label": "正光秀水", "lat": 24.0615, "lng": 120.4945, "keywords": ["正光秀水", "秀水"]},
+    "S01": {"label": "01彰南", "lat": 24.0853, "lng": 120.5621, "keywords": ["01彰南", "彰南"]},
+    "S02": {"label": "02中正", "lat": 24.0835, "lng": 120.5432, "keywords": ["02中正", "中正"]},
+    "S03": {"label": "03民族", "lat": 24.0754, "lng": 120.5413, "keywords": ["03民族", "民族"]},
+    "S05": {"label": "05鹿港", "lat": 24.0598, "lng": 120.4368, "keywords": ["05鹿港", "鹿港"]},
+    "S06": {"label": "06溪湖", "lat": 23.9602, "lng": 120.4789, "keywords": ["06溪湖", "溪湖"]},
+    "S07": {"label": "07員林", "lat": 23.9615, "lng": 120.5819, "keywords": ["07員林", "員林"]},
+    "S08": {"label": "08烏日", "lat": 24.1079, "lng": 120.6248, "keywords": ["08烏日", "烏日"]},
+    "S10": {"label": "10文武", "lat": 24.0499, "lng": 120.4391, "keywords": ["10文武", "文武"]},
+    "GAOGONG": {"label": "高工", "lat": 24.1145, "lng": 120.6632, "keywords": ["高工"]},
+    "HEMEI": {"label": "和美", "lat": 24.1112, "lng": 120.4961, "keywords": ["和美"]},
+    "SHENGANG": {"label": "伸港", "lat": 24.1469, "lng": 120.4855, "keywords": ["伸港"]},
+    "HUATAN": {"label": "花壇", "lat": 24.0251, "lng": 120.5382, "keywords": ["花壇"]},
+    "DACUN": {"label": "大村", "lat": 23.9936, "lng": 120.5665, "keywords": ["大村"]},
+    "PUXIN": {"label": "埔心", "lat": 23.9531, "lng": 120.5418, "keywords": ["埔心"]},
+    "YONGJING": {"label": "永靖", "lat": 23.9248, "lng": 120.5474, "keywords": ["永靖"]},
+    "SHETOU": {"label": "社頭", "lat": 23.8975, "lng": 120.5885, "keywords": ["社頭"]},
+    "TIANZHONG": {"label": "田中", "lat": 23.8588, "lng": 120.5866, "keywords": ["田中"]},
+    "BEIDOU": {"label": "北斗", "lat": 23.8715, "lng": 120.5256, "keywords": ["北斗"]},
+    "ERLIN": {"label": "二林", "lat": 23.9001, "lng": 120.3698, "keywords": ["二林"]},
+    "SHALU": {"label": "沙鹿", "lat": 24.2335, "lng": 120.5661, "keywords": ["沙鹿"]},
+    "LONGJING": {"label": "龍井", "lat": 24.1932, "lng": 120.5458, "keywords": ["龍井"]},
+    "WUQI": {"label": "梧棲", "lat": 24.2549, "lng": 120.5315, "keywords": ["梧棲"]},
+    "QINGSHUI": {"label": "清水", "lat": 24.2685, "lng": 120.5748, "keywords": ["清水"]},
+    "DALI": {"label": "大里", "lat": 24.0994, "lng": 120.6778, "keywords": ["大里"]},
+    "TAIPING": {"label": "太平", "lat": 24.1265, "lng": 120.7154, "keywords": ["太平"]},
+    "WUFENG": {"label": "霧峰", "lat": 24.0618, "lng": 120.7002, "keywords": ["霧峰"]},
+    "NANTUN": {"label": "南屯", "lat": 24.1388, "lng": 120.6401, "keywords": ["南屯"]},
+    "XITUN": {"label": "西屯", "lat": 24.1652, "lng": 120.6358, "keywords": ["西屯"]},
+    "BEITUN": {"label": "北屯", "lat": 24.1821, "lng": 120.6865, "keywords": ["北屯"]},
+    "FENGYUAN": {"label": "豐原", "lat": 24.2518, "lng": 120.7185, "keywords": ["豐原"]},
+}
+
+FREIGHT_IMPORT_DATA = [
+    ("2026-10-16", 2, 2500), ("2026-10-19", 2, 2500), ("2026-10-20", 2, 2500), ("2026-10-22", 1, 2500),
+    ("2026-10-27", 1, 2500), ("2026-10-28", 2, 2500), ("2026-10-29", 2, 2500), ("2026-10-30", 2, 2500),
+    ("2026-11-02", 1, 2500), ("2026-11-03", 2, 2500), ("2026-11-05", 2, 2500), ("2026-11-06", 1, 2500),
+    ("2026-11-09", 2, 2500), ("2026-11-10", 2, 2500), ("2026-11-11", 2, 2500), ("2026-11-12", 2, 2500),
+    ("2026-11-13", 2, 2500), ("2026-11-14", 1, 2500), ("2026-11-16", 2, 2500), ("2026-11-17", 2, 2500),
+    ("2026-11-18", 2, 2500), ("2026-11-19", 2, 2500), ("2026-11-21", 2, 3000), ("2026-11-23", 2, 2500),
+    ("2026-11-24", 2, 2500), ("2026-11-25", 2, 2500), ("2026-11-26", 2, 2500), ("2026-11-27", 2, 2500),
+    ("2026-11-28", 1, 2500), ("2026-11-30", 2, 2500), ("2026-12-01", 2, 2500), ("2026-12-02", 2, 2500),
+    ("2026-12-03", 2, 2500), ("2026-12-04", 2, 2500), ("2026-12-05", 1, 2500),
+    ("2026-12-08", 2, 2500), ("2026-12-09", 2, 2500), ("2026-12-10", 2, 2500),
+]
+FREIGHT_IMPORT_MAP = {d: {"trips": t, "unitPrice": p} for d, t, p in FREIGHT_IMPORT_DATA}
+
+HISTORY_TIME_DATA = {
+    "2026-11-27": {"常溫車": {"d": "12:16"}, "GDP溫控車": {"d": "11:50", "x": "12:50"}},
+    "2026-11-28": {"常溫車": {"d": "12:00", "r": "14:56"}},
+    "2026-11-30": {"常溫車": {"d": "12:45", "r": "15:04"}, "GDP溫控車": {"d": "11:55", "x": "12:53", "r": "16:38"}},
+    "2026-12-01": {"常溫車": {"d": "12:35", "r": "15:40"}, "GDP溫控車": {"d": "12:08", "x": "12:54", "r": "16:30"}},
+    "2026-12-02": {"常溫車": {"d": "12:25", "r": "14:30"}, "GDP溫控車": {"d": "12:10", "x": "12:58", "r": "17:09"}},
+    "2026-12-03": {"常溫車": {"d": "12:30", "r": "15:23"}, "GDP溫控車": {"d": "12:10", "x": "12:45", "r": "16:16"}},
+    "2026-12-04": {"常溫車": {"d": "12:32", "r": "14:35"}, "GDP溫控車": {"d": "12:04", "x": "12:56", "r": "16:21"}},
+    "2026-12-05": {"常溫車": {"d": "11:55", "r": "14:31"}},
+    "2026-12-07": {"常溫車": {"d": "12:56", "r": "15:03"}, "GDP溫控車": {"d": "11:30", "x": "12:30", "r": "15:55"}},
+    "2026-12-08": {"常溫車": {"d": "12:28", "r": "15:10"}, "GDP溫控車": {"d": "11:40", "x": "12:18", "r": "15:30"}},
+    "2026-12-10": {"常溫車": {"d": "12:19", "r": "15:22"}, "GDP溫控車": {"d": "11:37", "a": "12:31", "x": "12:42", "r": "16:20"}},
+    "2026-12-11": {"常溫車": {"d": "12:37", "r": "14:47"}, "GDP溫控車": {"d": "11:39", "a": "12:17", "x": "12:30", "r": "16:04"}},
+    "2026-12-12": {"常溫車": {"d": "12:02", "r": "14:55"}},
+}
+
+HISTORY_IMPORT_DATA = [
+    {"p": "A-01", "d": "2026-10-16", "k": "實出", "v": "常溫車", "s": [["03民族", 10, 21, 6, 2, None, "回收無資料", ""], ["02中正", 20, 17, 2, 1, None, "回收無資料", ""], ["01彰南", 11, 14, 2, 8, None, "其他不確定、回收無資料", ""], ["08烏日", 9, 27, 1, 2, None, "回收無資料", ""]]},
+    {"p": "A-02", "d": "2026-10-19", "k": "實出", "v": "常溫車", "s": [["05鹿港", 21, 35, 6, 2, 7, "回收不確定", ""], ["10文武", 13, 59, 8, 1, 5, "回收不確定", ""], ["06溪湖", 14, 40, 3, 1, 4, "回收不確定", ""], ["07員林", 12, 7, 3, 0, 5, "回收不確定", ""]]},
+    {"p": "A-03", "d": "2026-10-20", "k": "實出", "v": "常溫車", "s": [["03民族", 10, 53, 4, 0, 1, "", ""], ["02中正", 12, 49, 6, 0, 4, "回收不確定", ""], ["01彰南", 12, 41, 5, 0, 4, "回收不確定", ""], ["08烏日", 12, 37, 5, 1, 6, "回收不確定", ""]]},
+    {"p": "A-04", "d": "2026-10-22", "k": "實出", "v": "常溫車", "s": [["05鹿港", 10, 19, 4, 0, 4, "", ""], ["10文武", 5, 14, 1, 0, 3, "回收不確定", ""], ["06溪湖", 5, 15, 2, 0, 13, "回收不確定", ""], ["07員林", 6, 11, 4, 1, 7, "回收不確定", ""]]},
+    {"p": "A-05", "d": "2026-10-27", "k": "實出", "v": "常溫車", "s": [["03民族", 8, 9, 5, 0, 5, "回收不確定", ""], ["02中正", 15, 7, 5, 1, 5, "回收不確定", ""], ["01彰南", 9, 8, 5, 1, 4, "回收不確定", ""], ["08烏日", 5, 5, 2, 1, 9, "回收不確定", ""]]},
+    {"p": "A-06", "d": "2026-10-28", "k": "實出", "v": "常溫車", "s": [["05鹿港", 16, 2, 5, 0, 5, "回收不確定", ""], ["10文武", 10, 2, 6, 0, 1, "回收不確定", ""], ["06溪湖", 7, 5, 4, 1, 7, "回收不確定", ""], ["07員林", 10, 10, 1, 2, 10, "回收不確定", ""]]},
+    {"p": "A-08", "d": "2026-10-29", "k": "實出", "v": "常溫車", "s": [["03民族", 5, 25, 6, 0, 3, "回收不確定", ""], ["02中正", 10, 29, 3, 0, 2, "回收不確定", ""], ["01彰南", 8, 29, 2, 1, 5, "回收不確定", ""], ["08烏日", 6, 23, 4, 3, 3, "回收不確定", ""]]},
+    {"p": "A-10", "d": "2026-10-30", "k": "實出", "v": "常溫車", "s": [["05鹿港", 6, 21, 6, 0, 2, "回收不確定", ""], ["10文武", 6, 32, 3, 0, 1, "回收不確定", ""], ["06溪湖", 5, 23, 4, 1, 4, "回收不確定", ""], ["07員林", 3, 33, 1, 0, 1, "回收不確定", ""]]},
+    {"p": "A-11", "d": "2026-11-02", "k": "實出", "v": "常溫車", "s": [["05鹿港", 18, 10, 0, 0, 3, "回收不確定", ""], ["10文武", 13, 19, 1, 0, 2, "回收不確定", ""], ["06溪湖", 11, 7, 0, 1, 3, "回收不確定", ""], ["07員林", 14, 6, 0, 1, 3, "回收不確定", ""]]},
+    {"p": "A-12", "d": "2026-11-03", "k": "實出", "v": "常溫車", "s": [["03民族", 13, 17, 2, 0, 6, "回收不確定", ""], ["02中正", 28, 23, 1, 1, 2, "回收不確定", ""], ["01彰南", 14, 17, 1, 0, 2, "回收不確定", ""], ["08烏日", 14, 28, 4, 3, 4, "回收不確定", ""]]},
+    {"p": "A-13", "d": "2026-11-05", "k": "實出", "v": "常溫車", "s": [["05鹿港", 16, 24, 2, 1, 1, "回收不確定", ""], ["10文武", 10, 24, 4, 0, 0, "", ""], ["06溪湖", 14, 22, 3, 1, 0, "", ""], ["07員林", 13, 6, 4, 0, 2, "回收不確定", ""]]},
+    {"p": "A-14", "d": "2026-11-06", "k": "實出", "v": "常溫車", "s": [["03民族", 14, 4, 2, 1, 3, "回收不確定", ""], ["02中正", 17, 31, 2, 1, 2, "回收不確定", ""], ["01彰南", 12, 12, 1, 1, 0, "", ""], ["08烏日", 9, 12, 0, 0, 2, "回收不確定", ""]]},
+    {"p": "A-15", "d": "2026-11-09", "k": "應出代", "v": "常溫車", "s": [["03民族", 5, 9, 0, 0, 0, "應出代", ""], ["02中正", 6, 17, 0, 0, 0, "", ""], ["01彰南", 5, 15, 0, 0, 0, "", ""], ["08烏日", 4, 15, 0, 0, 0, "", ""]]},
+    {"p": "A-16", "d": "2026-11-09", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 4, 0, 3, 0, 0, "", ""], ["10文武", 3, 0, 0, 0, 0, "", ""], ["06溪湖", 3, 0, 0, 0, 1, "", ""], ["07員林", 2, 0, 2, 0, 0, "", ""], ["03民族", 2, 0, 0, 1, 1, "", ""], ["02中正", 4, 0, 1, 0, 3, "回收不確定", ""], ["01彰南", 2, 0, 0, 0, 0, "", ""], ["08烏日", 2, 0, 0, 0, 0, "", ""]]},
+    {"p": "A-17", "d": "2026-11-10", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 2, 0, 2, 0, 0, "", ""], ["10文武", 1, 0, 0, 0, 0, "", ""], ["06溪湖", 1, 0, 0, 0, 0, "", ""], ["07員林", 1, 0, 1, 0, 2, "", ""], ["03民族", 1, 0, 0, 0, 0, "", ""], ["02中正", 2, 0, 0, 1, 1, "", ""], ["01彰南", 1, 0, 0, 1, 0, "", ""], ["08烏日", 1, 0, 1, 1, 1, "", ""]]},
+    {"p": "A-18", "d": "2026-11-10", "k": "實出", "v": "常溫車", "s": [["05鹿港", 11, 27, 0, 1, 0, "", ""], ["10文武", 6, 42, 0, 0, 0, "", ""], ["06溪湖", 7, 16, 0, 0, 0, "", ""], ["07員林", 7, 15, 0, 0, 0, "", ""]]},
+    {"p": "A-19", "d": "2026-11-11", "k": "應出代", "v": "常溫車", "s": [["03民族", 4, 3, 0, 0, 0, "", ""], ["02中正", 4, 17, 0, 0, 0, "", ""], ["01彰南", 3, 5, 0, 0, 0, "", ""], ["08烏日", 3, 8, 0, 0, 0, "", ""]]},
+    {"p": "A-20", "d": "2026-11-11", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 2, 0, 2, 0, 0, "", ""], ["10文武", 1, 0, 1, 0, 0, "", ""], ["06溪湖", 1, 0, 1, 0, 0, "", ""], ["07員林", 2, 0, 0, 0, 0, "", ""], ["03民族", 1, 0, 1, 0, 0, "", ""], ["02中正", 2, 0, 0, 0, 0, "", ""], ["01彰南", 2, 0, 0, 0, 0, "", ""], ["08烏日", 1, 0, 0, 0, 0, "", ""]]},
+    {"p": "A-21", "d": "2026-11-12", "k": "應出代", "v": "常溫車", "s": [["05鹿港", 8, 8, 0, 0, 0, "", ""], ["10文武", 6, 9, 0, 0, 0, "", ""], ["06溪湖", 6, 15, 0, 0, 0, "", ""], ["07員林", 5, 9, 0, 0, 0, "", ""]]},
+    {"p": "A-22", "d": "2026-11-12", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 2, 1, 0, 0, 0, "", ""], ["10文武", 1, 1, 0, 0, 0, "", ""], ["06溪湖", 1, 0, 0, 0, 0, "", ""], ["07員林", 2, 0, 0, 0, 0, "", ""], ["03民族", 1, 0, 0, 0, 1, "", ""], ["02中正", 3, 1, 0, 0, 0, "", ""], ["01彰南", 2, 0, 0, 0, 0, "", ""], ["08烏日", 1, 1, 0, 1, 0, "", ""]]},
+    {"p": "A-23", "d": "2026-11-13", "k": "應出代", "v": "常溫車", "s": [["03民族", 6, 11, 0, 0, 0, "", ""], ["02中正", 8, 12, 0, 0, 0, "", ""], ["01彰南", 6, 15, 0, 0, 0, "", ""], ["08烏日", 4, 18, 0, 0, 0, "", ""]]},
+    {"p": "A-24", "d": "2026-11-13", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 1, 1, 0, 0, 1, "", ""], ["10文武", 1, 1, 0, 0, 1, "", ""], ["06溪湖", 1, 0, 0, 0, 0, "", ""], ["07員林", 1, 0, 0, 0, 0, "", ""], ["03民族", 1, 0, 0, 0, 1, "", ""], ["02中正", 3, 0, 0, 0, 2, "", ""], ["01彰南", 2, 0, 0, 0, 0, "", ""], ["08烏日", 1, 0, 0, 0, 0, "", ""]]},
+    {"p": "A-25", "d": "2026-11-14", "k": "應出代", "v": "常溫車", "s": [["05鹿港", 6, 16, 1, 0, 0, "", ""], ["10文武", 4, 8, 0, 0, 0, "", ""], ["06溪湖", 3, 8, 1, 0, 0, "", ""], ["07員林", 3, 11, 0, 0, 0, "", ""]]},
+    {"p": "A-26", "d": "2026-11-16", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 6, 0, 0, 0, 0, "", ""], ["10文武", 3, 0, 0, 0, 0, "", ""], ["06溪湖", 3, 1, 0, 0, 0, "", ""], ["07員林", 4, 0, 0, 0, 0, "", ""], ["03民族", 2, 0, 0, 0, 0, "", ""], ["02中正", 3, 0, 0, 0, 1, "", ""], ["01彰南", 3, 0, 0, 0, 0, "", ""], ["08烏日", 2, 0, 0, 0, 0, "", ""]]},
+    {"p": "A-27", "d": "2026-11-16", "k": "應出代", "v": "常溫車", "s": [["03民族", 6, 12, 0, 0, 0, "", ""], ["02中正", 10, 12, 0, 0, 0, "", ""], ["01彰南", 7, 16, 0, 0, 0, "", ""], ["08烏日", 5, 13, 0, 0, 0, "", ""]]},
+    {"p": "A-28", "d": "2026-11-17", "k": "應出代", "v": "常溫車", "s": [["05鹿港", 6, 22, 0, 0, 0, "", ""], ["10文武", 7, 19, 0, 0, 0, "", ""], ["06溪湖", 7, 13, 0, 0, 0, "", ""], ["07員林", 3, 13, 1, 0, 0, "", ""]]},
+    {"p": "A-29", "d": "2026-11-17", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 2, 0, 0, 0, 0, "", ""], ["10文武", 1, 0, 0, 0, 0, "", ""], ["06溪湖", 1, 0, 0, 0, 0, "", ""], ["07員林", 1, 0, 0, 0, 0, "", ""], ["03民族", 1, 0, 0, 0, 1, "", ""], ["02中正", 2, 0, 0, 0, 0, "", ""], ["01彰南", 1, 0, 0, 0, 0, "", ""], ["08烏日", 1, 0, 0, 0, 0, "", ""]]},
+    {"p": "A-30", "d": "2026-11-18", "k": "應出代", "v": "常溫車", "s": [["03民族", 4, 5, 0, 0, 0, "", ""], ["02中正", 6, 3, 0, 0, 0, "", ""], ["01彰南", 4, 6, 0, 0, 0, "", ""], ["08烏日", 4, 9, 0, 0, 0, "", ""]]},
+    {"p": "A-31", "d": "2026-11-18", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 2, 0, 0, 0, 0, "", ""], ["10文武", 1, 0, 0, 0, 0, "", ""], ["06溪湖", 1, 0, 0, 0, 0, "", ""], ["07員林", 1, 0, 0, 0, 1, "", ""], ["03民族", 1, 0, 0, 0, 0, "", ""], ["02中正", 2, 0, 0, 0, 0, "", ""], ["01彰南", 1, 0, 0, 0, 0, "", ""], ["08烏日", 1, 0, 0, 0, 0, "", ""]]},
+    {"p": "A-32", "d": "2026-11-19", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 2, 0, 0, 0, 0, "", ""], ["10文武", 1, 0, 0, 0, 0, "", ""], ["06溪湖", 1, 0, 0, 0, 0, "", ""], ["07員林", 1, 0, 0, 0, 0, "", ""], ["03民族", 1, 0, 0, 0, 0, "", ""], ["02中正", 1, 0, 0, 0, 0, "", ""], ["01彰南", 1, 0, 0, 0, 0, "", ""], ["08烏日", 1, 0, 0, 0, 0, "", ""]]},
+    {"p": "A-33", "d": "2026-11-19", "k": "應出代", "v": "常溫車", "s": [["05鹿港", 6, 8, 0, 0, 0, "", ""], ["10文武", 5, 6, 0, 0, 0, "", ""], ["06溪湖", 4, 22, 0, 0, 0, "", ""], ["07員林", 5, 14, 0, 0, 0, "", ""]]},
+    {"p": "A-34", "d": "2026-11-21", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 3, 0, 0, 0, 0, "", ""], ["10文武", 2, 0, 0, 0, 0, "", ""], ["06溪湖", 2, 0, 0, 0, 0, "", ""], ["07員林", 5, 10, 0, 0, 0, "", ""], ["03民族", 2, 0, 0, 0, 0, "", ""], ["02中正", 4, 0, 0, 0, 0, "", ""], ["01彰南", 3, 0, 0, 0, 0, "", ""], ["08烏日", 2, 0, 0, 0, 0, "", ""]]},
+    {"p": "A-35", "d": "2026-11-21", "k": "應出代", "v": "常溫車", "s": [["05鹿港", 6, 9, 0, 0, 0, "", ""], ["10文武", 5, 3, 0, 0, 0, "", ""], ["06溪湖", 5, 7, 0, 0, 0, "", ""], ["07員林", 4, 10, 0, 0, 0, "", ""], ["03民族", 6, 9, 0, 0, 0, "", ""], ["02中正", 8, 17, 0, 0, 0, "", ""], ["01彰南", 6, 9, 0, 0, 0, "", ""], ["08烏日", 4, 3, 0, 0, 0, "", ""]]},
+    {"p": "A-36", "d": "2026-11-23", "k": "應出代", "v": "常溫車", "s": [["03民族", 4, 12, 0, 0, 0, "", ""], ["02中正", 5, 4, 0, 0, 0, "", ""], ["01彰南", 3, 9, 0, 0, 0, "", ""], ["08烏日", 2, 8, 0, 0, 0, "", ""]]},
+    {"p": "A-37", "d": "2026-11-23", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 2, 0, 0, 0, 0, "", ""], ["10文武", 1, 0, 0, 0, 0, "", ""], ["06溪湖", 2, 0, 0, 0, 0, "", ""], ["07員林", 1, 0, 0, 0, 0, "", ""], ["03民族", 1, 0, 0, 0, 0, "", ""], ["02中正", 3, 0, 0, 0, 0, "", ""], ["01彰南", 1, 0, 0, 0, 0, "", ""], ["08烏日", 1, 0, 0, 0, 0, "", ""]]},
+    {"p": "A-38", "d": "2026-11-24", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 2, 0, 0, 0, 0, "", ""], ["10文武", 1, 0, 0, 0, 0, "", ""], ["06溪湖", 1, 0, 0, 0, 0, "", ""], ["07員林", 1, 0, 0, 0, 0, "", ""], ["03民族", 1, 0, 0, 0, 0, "", ""], ["01彰南", 2, 0, 0, 0, 0, "", ""], ["08烏日", 1, 0, 0, 0, 0, "", ""]]},
+    {"p": "A-39", "d": "2026-11-24", "k": "應出代", "v": "常溫車", "s": [["05鹿港", 7, 11, 0, 0, 0, "", ""], ["10文武", 4, 13, 0, 0, 0, "", ""], ["06溪湖", 6, 14, 0, 0, 0, "", ""], ["07員林", 3, 16, 0, 0, 0, "", ""]]},
+    {"p": "A-40", "d": "2026-11-25", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 1, 0, 0, 0, 0, "", ""], ["10文武", 1, 0, 0, 0, 0, "", ""], ["06溪湖", 1, 0, 0, 0, 0, "", ""], ["07員林", 1, 0, 0, 0, 0, "", ""], ["03民族", 1, 0, 0, 0, 0, "", ""], ["02中正", 3, 0, 0, 0, 0, "", ""], ["01彰南", 2, 0, 0, 0, 0, "", ""], ["08烏日", 1, 0, 0, 0, 0, "", ""]]},
+    {"p": "A-41", "d": "2026-11-25", "k": "應出代", "v": "常溫車", "s": [["03民族", 3, 11, 0, 0, 0, "", ""], ["02中正", 6, 8, 0, 0, 0, "", ""], ["01彰南", 4, 5, 0, 0, 0, "", ""], ["08烏日", 3, 6, 0, 0, 0, "", ""]]},
+    {"p": "B-1", "d": "2026-11-26", "k": "實出", "v": "常溫車", "s": [["05鹿港", 7, 6, 0, 0, 0, "", ""], ["10文武", 7, 11, 0, 0, 0, "", ""], ["06溪湖", 5, 5, 0, 0, 0, "", ""], ["07員林", 3, 2, 0, 0, 0, "", "14:38"]]},
+    {"p": "B-2", "d": "2026-11-26", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 1, 0, 0, 0, 0, "", ""], ["10文武", 2, 0, 0, 0, 0, "", ""], ["06溪湖", 1, 0, 0, 0, 0, "", ""], ["07員林", 1, 1, 0, 0, 0, "", "14:40"], ["03民族", 1, 0, 0, 0, 0, "", "15:17"], ["01彰南", 1, 0, 0, 0, 0, "", "15:33"], ["08烏日", 1, 0, 0, 0, 0, "", "16:00"]]},
+    {"p": "C-1", "d": "2026-11-27", "k": "實出", "v": "常溫車", "s": [["03民族", 5, 7, 0, 0, 0, "", "12:54"], ["02中正", 6, 8, 0, 0, 0, "", "13:13"], ["01彰南", 5, 5, 0, 0, 0, "", "13:26"], ["08烏日", 3, 2, 0, 0, 0, "", "13:45"]]},
+    {"p": "C-2", "d": "2026-11-27", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 2, 0, 0, 0, 0, "", "13:15"], ["10文武", 1, 0, 0, 0, 0, "", "13:22"], ["06溪湖", 1, 2, 0, 0, 0, "", "13:53"], ["07員林", 1, 0, 0, 0, 0, "", "14:35"], ["03民族", 1, 0, 0, 0, 0, "", "15:17"], ["02中正", 3, 0, 0, 0, 0, "", "15:31"], ["01彰南", 1, 0, 0, 0, 0, "", "15:48"], ["08烏日", 1, 0, 0, 0, 0, "", "16:06"]]},
+    {"p": "D-1", "d": "2026-11-28", "k": "應出代", "v": "常溫車", "s": [["05鹿港", 6, 5, 0, 0, 0, "", "12:52"], ["10文武", 4, 8, 0, 0, 0, "", "13:01"], ["06溪湖", 3, 23, 0, 0, 0, "", "13:31"], ["07員林", 4, 5, 0, 0, 0, "", "14:05"]]},
+    {"p": "E-1", "d": "2026-11-30", "k": "應出代", "v": "常溫車", "s": [["03民族", 4, 11, 0, 0, 0, "", "13:23"], ["02中正", 8, 8, 0, 0, 0, "", "13:40"], ["01彰南", 4, 14, 0, 0, 0, "", "13:55"], ["08烏日", 3, 8, 0, 0, 0, "", "14:15"]]},
+    {"p": "E-2", "d": "2026-11-30", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 3, 0, 0, 0, 0, "", "13:17"], ["10文武", 1, 0, 0, 0, 0, "", "13:26"], ["06溪湖", 2, 0, 0, 0, 0, "", "13:56"], ["07員林", 3, 0, 0, 0, 0, "", "14:39"], ["03民族", 1, 0, 0, 0, 0, "", "15:12"], ["02中正", 4, 0, 0, 0, 0, "", "15:25"], ["01彰南", 2, 0, 0, 0, 0, "", "15:41"], ["08烏日", 1, 0, 0, 0, 0, "", "16:07"]]},
+    {"p": "F-1", "d": "2026-12-01", "k": "應出代", "v": "常溫車", "s": [["05鹿港", 7, 17, 0, 0, 0, "", "13:22"], ["10文武", 4, 18, 0, 0, 0, "", "13:33"], ["06溪湖", 3, 18, 0, 0, 0, "", "14:08"], ["07員林", 4, 19, 0, 0, 0, "", "14:43"]]},
+    {"p": "F-2", "d": "2026-12-01", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 1, 0, 0, 0, 0, "", "13:15"], ["10文武", 1, 0, 0, 0, 0, "", "13:22"], ["06溪湖", 1, 0, 0, 0, 0, "", "13:49"], ["07員林", 2, 0, 0, 0, 0, "", "14:30"], ["03民族", 1, 0, 0, 0, 0, "", "15:09"], ["01彰南", 1, 0, 0, 0, 0, "", "15:30"], ["08烏日", 1, 0, 0, 0, 0, "", "15:48"]]},
+    {"p": "G-1", "d": "2026-12-02", "k": "應出代", "v": "常溫車", "s": [["03民族", 4, 13, 0, 0, 0, "", "13:10"], ["02中正", 5, 14, 0, 0, 0, "", "13:26"], ["01彰南", 3, 5, 0, 0, 0, "", "13:40"], ["08烏日", 3, 8, 0, 0, 0, "", "14:02"]]},
+    {"p": "G-2", "d": "2026-12-02", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 1, 0, 0, 0, 0, "", "13:15"], ["10文武", 1, 0, 0, 0, 0, "", "13:15"], ["06溪湖", 1, 0, 0, 0, 0, "", "14:00"], ["07員林", 1, 0, 0, 0, 0, "", "15:00"], ["03民族", 1, 0, 0, 0, 0, "", "15:37"], ["02中正", 2, 0, 0, 0, 0, "", "15:57"], ["01彰南", 1, 0, 0, 0, 0, "", "16:08"], ["08烏日", 1, 0, 0, 0, 0, "", "16:25"]]},
+    {"p": "H-1", "d": "2026-12-03", "k": "應出代", "v": "常溫車", "s": [["05鹿港", 6, 8, 0, 0, 0, "", "13:09"], ["10文武", 3, 2, 0, 0, 0, "", "13:15"], ["06溪湖", 4, 11, 0, 0, 0, "", "13:46"], ["07員林", 6, 5, 0, 0, 0, "", "14:17"]]},
+    {"p": "H-2", "d": "2026-12-03", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 1, 0, 0, 0, 0, "", "13:00"], ["10文武", 1, 0, 0, 0, 0, "", "13:08"], ["06溪湖", 1, 0, 0, 0, 0, "", "13:34"], ["07員林", 1, 2, 0, 0, 0, "", "14:19"], ["03民族", 1, 1, 0, 0, 0, "", "14:58"], ["01彰南", 1, 0, 0, 0, 0, "", "15:16"], ["08烏日", 1, 1, 0, 0, 0, "", "15:45"]]},
+    {"p": "I-1", "d": "2026-12-04", "k": "應出代", "v": "常溫車", "s": [["03民族", 5, 11, 0, 0, 0, "", "13:12"], ["02中正", 6, 11, 0, 0, 0, "", "13:34"], ["01彰南", 4, 5, 0, 0, 0, "", "13:48"], ["08烏日", 4, 3, 0, 0, 0, "", "14:06"]]},
+    {"p": "I-2", "d": "2026-12-04", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 3, 2, 0, 0, 0, "", "13:09"], ["10文武", 1, 0, 0, 0, 0, "", "13:16"], ["06溪湖", 1, 0, 0, 0, 0, "", "13:45"], ["07員林", 1, 0, 0, 0, 0, "", "14:20"], ["03民族", 1, 0, 0, 0, 0, "", "15:10"], ["02中正", 2, 1, 0, 0, 0, "", "15:20"], ["01彰南", 2, 0, 0, 0, 0, "", "15:35"], ["08烏日", 1, 0, 0, 0, 0, "", "15:55"]]},
+    {"p": "J-1", "d": "2026-12-05", "k": "應出代", "v": "常溫車", "s": [["05鹿港", 6, 5, 0, 0, 0, "", "12:35"], ["10文武", 7, 6, 0, 0, 0, "", "12:43"], ["06溪湖", 5, 15, 0, 0, 0, "", "13:12"], ["07員林", 6, 2, 0, 0, 0, "", "13:41"]]},
+    {"p": "J-2", "d": "2026-12-07", "k": "應出代", "v": "常溫車", "s": [["03民族", 5, 7, 0, 0, 0, "", "13:39"], ["02中正", 7, 13, 0, 0, 0, "", "13:58"], ["01彰南", 5, 7, 0, 0, 0, "", "14:11"], ["08烏日", 5, 7, 0, 0, 0, "", "14:33"]]},
+    {"p": "J-3", "d": "2026-12-07", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 4, 0, 0, 0, 0, "", "12:49"], ["10文武", 2, 0, 0, 0, 0, "", "12:58"], ["06溪湖", 2, 0, 0, 0, 0, "", "13:30"], ["07員林", 3, 1, 0, 0, 0, "", "14:00"], ["03民族", 2, 0, 0, 0, 0, "", "14:39"], ["02中正", 4, 3, 0, 0, 0, "", "14:50"], ["01彰南", 2, 0, 0, 0, 0, "", "15:05"], ["08烏日", 2, 0, 0, 0, 0, "", "15:25"]]},
+    {"p": "K-1", "d": "2026-12-08", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 2, 0, 0, 0, 0, "", "12:36"], ["10文武", 1, 0, 0, 0, 0, "", "12:46"], ["06溪湖", 1, 0, 0, 0, 0, "", "13:15"], ["07員林", 1, 0, 0, 0, 0, "", "13:50"], ["03民族", 1, 0, 0, 0, 0, "", "14:26"], ["01彰南", 1, 0, 0, 0, 0, "", "14:42"], ["08烏日", 1, 0, 0, 0, 0, "", "15:02"]]},
+    {"p": "K-2", "d": "2026-12-08", "k": "實出", "v": "常溫車", "s": [["05鹿港", 6, 14, 0, 0, 0, "", "13:18"], ["10文武", 3, 3, 0, 0, 0, "", "13:26"], ["06溪湖", 5, 15, 0, 0, 0, "", "13:57"], ["07員林", 3, 17, 0, 0, 0, "", "14:33"]]},
+    {"p": "L-1", "d": "2026-12-09", "k": "應出代", "v": "常溫車", "s": [["03民族", 2, 3, 0, 0, 0, "", ""], ["02中正", 4, 4, 0, 0, 0, "", ""], ["01彰南", 2, 5, 0, 0, 0, "", ""], ["08烏日", 2, 6, 0, 0, 0, "", ""]]},
+    {"p": "L-2", "d": "2026-12-09", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 2, 0, 0, 0, 0, "", ""], ["10文武", 1, 0, 0, 0, 0, "", ""], ["06溪湖", 1, 0, 0, 0, 0, "", ""], ["07員林", 1, 0, 0, 0, 0, "", ""], ["03民族", 1, 0, 0, 0, 0, "", ""], ["02中正", 3, 0, 0, 0, 0, "", ""], ["01彰南", 1, 0, 0, 0, 0, "", ""], ["08烏日", 1, 0, 0, 0, 0, "", ""]]},
+    {"p": "M-1", "d": "2026-12-10", "k": "實出", "v": "常溫車", "s": [["05鹿港", 5, 12, 0, 0, 0, "", "13:11"], ["10文武", 3, 6, 0, 0, 4, "", "13:19", 4], ["06溪湖", 4, 8, 0, 0, 0, "", "13:45"], ["07員林", 3, 18, 0, 0, 0, "", "14:21"]]},
+    {"p": "M-2", "d": "2026-12-10", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 2, 0, 0, 0, 0, "", "12:58"], ["10文武", 1, 0, 0, 0, 0, "", "13:05"], ["06溪湖", 1, 0, 0, 0, 0, "", "13:29"], ["07員林", 1, 0, 0, 0, 4, "", "", 4], ["03民族", 1, 0, 0, 0, 0, "", "14:49"], ["02中正", 0, 0, 0, 0, 0, "", ""], ["01彰南", 1, 0, 0, 0, 0, "", "15:08"], ["08烏日", 1, 0, 0, 0, 0, "", "15:24"]]},
+    {"p": "N-1", "d": "2026-12-11", "k": "實出", "v": "常溫車", "s": [["03民族", 5, 7, 0, 0, 4, "", "13:10", 4], ["02中正", 8, 8, 0, 0, 10, "", "13:27", 10], ["01彰南", 4, 8, 0, 0, 0, "", "13:48"], ["08烏日", 6, 17, 0, 0, 0, "", "14:13"]]},
+    {"p": "N-2", "d": "2026-12-11", "k": "實出", "v": "GDP溫控車", "s": [["05鹿港", 1, 0, 1, 0, 8, "", "12:47", 8], ["10文武", 1, 0, 1, 0, 0, "", "12:56"], ["06溪湖", 1, 1, 1, 0, 5, "", "13:23", 5], ["07員林", 1, 0, 0, 0, 7, "", "14:03", 7], ["03民族", 1, 0, 1, 0, 0, "", "14:41"], ["02中正", 3, 0, 1, 0, 0, "", "14:52"], ["01彰南", 1, 0, 1, 0, 0, "", "15:06"], ["08烏日", 0, 0, 1, 0, 6, "", "15:26", 6]]},
+    {"p": "O-1", "d": "2026-12-12", "k": "實出", "v": "常溫車", "s": [["05鹿港", 8, 10, 0, 0, 0, "", "12:54"], ["10文武", 6, 5, 0, 0, 8, "", "13:03", 8], ["06溪湖", 5, 17, 0, 0, 0, "", "13:31"], ["07員林", 4, 1, 0, 0, 0, "", "14:03"]]},
+]
 
 
-# ====================================================================== 基礎
-@st.cache_resource(show_spinner=False)
-def get_store():
-    return make_store(st.secrets)
+# ==========================================
+# 預設倉別設定與基礎工具函式
+# ==========================================
+def create_zhengguang_default_config():
+    return {
+        "normalVehicles": [{"id": "zg_nv_1", "plate": "KPE-5600", "driver": "許恆凱", "tonnage": "3.5T", "capacity": "120", "freight": "2500", "startDate": ""}],
+        "gdpVehicles": [{"id": "zg_gv_1", "plate": "KPB-1060", "driver": "周于軒", "tonnage": "3.5T", "capacity": "100", "freight": "2500", "startDate": ""}],
+        "scheduleRules": [
+            {"id": "zg_sr_1", "label": "常溫車（週一、三、五）藥局店名", "vehicleType": "常溫車", "days": [1, 3, 5], "storesText": "03民族、02中正、01彰南、08烏日"},
+            {"id": "zg_sr_2", "label": "常溫車（週二、四、六）藥局店名", "vehicleType": "常溫車", "days": [2, 4, 6], "storesText": "05鹿港、10文武、06溪湖、07員林"},
+            {"id": "zg_sr_3", "label": "GDP溫控車（週一～週五）藥局店名", "vehicleType": "GDP溫控車", "days": [1, 2, 3, 4, 5], "storesText": "05鹿港、10文武、06溪湖、07員林、03民族、02中正、01彰南、08烏日"},
+        ],
+        "distributors": ["創新", "峻富", "華碩"],
+        "defaultStacking": "00:30",
+        "defaultUnloading": "00:30",
+        "storeCoords": "",
+    }
 
 
-store = get_store()
+def create_blank_warehouse_config(prefix="wh"):
+    return {
+        "normalVehicles": [{"id": f"{prefix}_nv_1", "plate": "", "driver": "", "tonnage": "", "capacity": "", "freight": "", "startDate": ""}],
+        "gdpVehicles": [{"id": f"{prefix}_gv_1", "plate": "", "driver": "", "tonnage": "", "capacity": "", "freight": "", "startDate": ""}],
+        "scheduleRules": [
+            {"id": f"{prefix}_sr_1", "label": "常溫車排程店名", "vehicleType": "常溫車", "days": [1, 2, 3, 4, 5, 6], "storesText": ""},
+            {"id": f"{prefix}_sr_2", "label": "GDP溫控車排程店名", "vehicleType": "GDP溫控車", "days": [1, 2, 3, 4, 5], "storesText": ""},
+        ],
+        "distributors": [],
+        "defaultStacking": "00:30",
+        "defaultUnloading": "00:30",
+        "storeCoords": "",
+    }
 
 
-def secret_key() -> str:
+def create_default_warehouse_configs():
+    return {
+        "大樹": create_blank_warehouse_config("ds"),
+        "佑全": create_blank_warehouse_config("yq"),
+        "正光": create_zhengguang_default_config(),
+    }
+
+
+def get_today_str() -> str:
+    return datetime.now(TZ_TAIPEI).strftime("%Y-%m-%d")
+
+
+def get_now_hhmm() -> str:
+    return datetime.now(TZ_TAIPEI).strftime("%H:%M")
+
+
+def get_weekday_info(date_str: str):
     try:
-        return str(st.secrets.get("app_secret", "pharma-default-secret"))
+        dt = datetime.strptime(date_str, "%Y-%m-%d").date()
+        # 轉換成與原版 JS 一致：週日=0, 週一=1 ... 週六=6
+        day_num = (dt.weekday() + 1) % 7
+        return day_num, WEEKDAY_MAP[day_num]
     except Exception:
-        return "pharma-default-secret"
+        return 1, "週一"
 
 
-def make_token(identity: str, pwd: str) -> str:
-    sig = hmac.new(secret_key().encode(), f"{identity}|{pwd}".encode(), hashlib.sha256).hexdigest()[:24]
-    return f"{identity}.{sig}"
+def normalize_time_input(raw) -> str:
+    if raw is None:
+        return ""
+    s = str(raw).strip()
+    if not s:
+        return ""
+    if re.fullmatch(r"\d{3,4}", s):
+        padded = s.zfill(4)
+        hh = min(23, int(padded[:2]))
+        mm = min(59, int(padded[2:]))
+        return f"{hh:02d}:{mm:02d}"
+    m = re.fullmatch(r"(\d{1,2}):(\d{1,2})", s)
+    if m:
+        hh = min(23, int(m.group(1)))
+        mm = min(59, int(m.group(2)))
+        return f"{hh:02d}:{mm:02d}"
+    return s
 
 
-def session_from_token(tok: str):
-    """重新整理網頁後免重新登入：用簽章比對所有合法密碼。"""
-    try:
-        identity, sig = tok.rsplit(".", 1)
-    except ValueError:
+def parse_hhmm_to_minutes(s: str):
+    norm = normalize_time_input(s)
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", norm)
+    if not m:
         return None
-    cands = ["888"] + [str(b + i) for base in L.VEHICLE_PASSWORD_BASE.values() for b in base.values() for i in range(9)]
-    for pwd in cands:
-        s = L.authenticate(identity, pwd)
-        if s and hmac.compare_digest(make_token(identity, pwd), f"{identity}.{sig}"):
-            return s
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return hh * 60 + mm
     return None
 
 
-def ss():
-    return st.session_state
+def format_minutes_to_hhmm(mins) -> str:
+    if mins is None:
+        return "00:00"
+    safe = max(0, int(round(mins)))
+    return f"{safe // 60:02d}:{safe % 60:02d}"
 
 
-if "session" not in ss():
-    ss().session = None
-    tok = st.query_params.get("t")
-    if tok:
-        ss().session = session_from_token(tok)
-
-session = ss().session
-
-
-def is_admin() -> bool:
-    return bool(session and session["role"] == "admin")
+def calc_diff_minutes(start_str: str, end_str: str):
+    s = parse_hhmm_to_minutes(start_str)
+    e = parse_hhmm_to_minutes(end_str)
+    if s is None or e is None:
+        return None
+    return (e - s) if e >= s else None
 
 
-def load_config():
-    cfgs, hdr = store.get_config()
-    return cfgs, hdr
+def parse_store_list_text(text: str):
+    if not text:
+        return []
+    return [x.strip() for x in re.split(r"[、,，\n;；]+", str(text)) if x.strip()]
 
 
-def toast(msg, icon="✅"):
-    st.toast(msg, icon=icon)
+def safe_int(val) -> int:
+    try:
+        if val in (None, "", "None"):
+            return 0
+        return max(0, int(float(val)))
+    except Exception:
+        return 0
 
 
-def km_sync(metrics_list):
-    """背景補查實際道路里程（查到的結果會同步雲端快取，之後不再重複查）。"""
-    if "km_loaded" not in ss():
+def safe_float(val) -> float:
+    try:
+        if val in (None, "", "None"):
+            return 0.0
+        return float(val)
+    except Exception:
+        return 0.0
+
+
+# ==========================================
+# 登入驗證
+# ==========================================
+def authenticate(identity: str, password: str):
+    pwd = str(password or "").strip()
+    if not identity or not pwd:
+        return None
+    if identity == ADMIN_IDENTITY:
+        return {"role": "admin", "identity": identity, "label": "日翊（管理者）"} if pwd == ADMIN_PASSWORD else None
+    base = VEHICLE_PASSWORD_BASE.get(identity)
+    if not base or not re.fullmatch(r"\d{3}", pwd):
+        return None
+    n = int(pwd)
+    if base["normal"] <= n <= base["normal"] + 8:
+        idx = n - base["normal"]
+        return {
+            "role": "driver",
+            "identity": identity,
+            "warehouse": identity,
+            "vehicleType": "常溫車",
+            "vehicleIndex": idx,
+            "label": f"{identity}・常溫第{CN_NUM[idx]}台",
+        }
+    if base["gdp"] <= n <= base["gdp"] + 8:
+        idx = n - base["gdp"]
+        return {
+            "role": "driver",
+            "identity": identity,
+            "warehouse": identity,
+            "vehicleType": "GDP溫控車",
+            "vehicleIndex": idx,
+            "label": f"{identity}・GDP第{CN_NUM[idx]}台",
+        }
+    return None
+
+
+# ==========================================
+# 資料儲存層（支援 Firebase Firestore 或 伺服器共用 SQLite）
+# ==========================================
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pharma_delivery.db")
+
+
+@st.cache_resource
+def init_storage():
+    """若 Streamlit Secrets 有設定 [firebase] 則連線 Firestore，否則自動啟用本地共用 SQLite"""
+    firestore_db = None
+    mode = "sqlite"
+    try:
+        if "firebase" in st.secrets:
+            import firebase_admin
+            from firebase_admin import credentials, firestore
+
+            if not firebase_admin._apps:
+                cred_dict = dict(st.secrets["firebase"])
+                if "private_key" in cred_dict:
+                    cred_dict["private_key"] = cred_dict["private_key"].replace("\\n", "\n")
+                cred = credentials.Certificate(cred_dict)
+                firebase_admin.initialize_app(cred)
+            firestore_db = firestore.client()
+            mode = "firebase"
+    except Exception as e:
+        print("Firebase 未啟用，改用共用 SQLite 模式:", e)
+
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.execute("CREATE TABLE IF NOT EXISTS kv_store (k TEXT PRIMARY KEY, v TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS daily_routes (date_str TEXT, warehouse TEXT, routes_json TEXT, PRIMARY KEY (date_str, warehouse))")
+    conn.execute("CREATE TABLE IF NOT EXISTS media_items (id TEXT PRIMARY KEY, kind TEXT, date_str TEXT, warehouse TEXT, route_no TEXT, vehicle_type TEXT, store_name TEXT, data_b64 TEXT, created_at REAL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS road_km_cache (chain_key TEXT PRIMARY KEY, km REAL)")
+    conn.commit()
+    return {"mode": mode, "firestore": firestore_db, "sqlite": conn}
+
+
+def load_global_state():
+    store = init_storage()
+    conn = store["sqlite"]
+    configs = None
+    headers = None
+
+    if store["mode"] == "firebase" and store["firestore"]:
         try:
-            L.ROAD_KM_CACHE.update(store.get_km_cache())
+            doc_ref = store["firestore"].collection("pharma_app").document("shared_config").get()
+            if doc_ref.exists:
+                d = doc_ref.to_dict()
+                configs = json.loads(d.get("warehouseConfigsJson", "null"))
+                headers = json.loads(d.get("summaryHeadersJson", "null"))
         except Exception:
             pass
-        ss().km_loaded = True
-    failed = ss().setdefault("km_failed", {})
-    pending = {}
-    for m in metrics_list:
-        if m["mileageSource"] == "estimate" and m["mileageChainKey"]:
-            kid = L.km_id(m["mileageChainKey"])
-            if kid not in L.ROAD_KM_CACHE and time.time() - failed.get(kid, 0) > 300:
-                pending[kid] = m["mileageNodes"]
-    changed = False
-    for kid, nodes in list(pending.items())[:4]:
-        km = L.fetch_road_km(nodes)
-        if km is None:
-            failed[kid] = time.time()
+
+    if not configs:
+        cur = conn.execute("SELECT v FROM kv_store WHERE k='warehouse_configs'").fetchone()
+        configs = json.loads(cur[0]) if cur else create_default_warehouse_configs()
+    if not headers:
+        cur = conn.execute("SELECT v FROM kv_store WHERE k='summary_headers'").fetchone()
+        headers = {**DEFAULT_SUMMARY_HEADERS, **(json.loads(cur[0]) if cur else {})}
+
+    return configs, headers
+
+
+def save_global_state(configs, headers):
+    store = init_storage()
+    conn = store["sqlite"]
+    conn.execute("INSERT OR REPLACE INTO kv_store (k, v) VALUES ('warehouse_configs', ?)", (json.dumps(configs, ensure_ascii=False),))
+    conn.execute("INSERT OR REPLACE INTO kv_store (k, v) VALUES ('summary_headers', ?)", (json.dumps(headers, ensure_ascii=False),))
+    conn.commit()
+
+    if store["mode"] == "firebase" and store["firestore"]:
+        try:
+            store["firestore"].collection("pharma_app").document("shared_config").set({
+                "warehouseConfigsJson": json.dumps(configs, ensure_ascii=False),
+                "summaryHeadersJson": json.dumps(headers, ensure_ascii=False),
+                "updatedAt": time.time(),
+            }, merge=True)
+        except Exception:
+            pass
+
+
+def get_scheduled_stores(date_str: str, vehicle_type: str, wh_cfg: dict, prefix: str = ""):
+    day_num, _ = get_weekday_info(date_str)
+    rules = wh_cfg.get("scheduleRules", [])
+    matched = [r for r in rules if r.get("vehicleType") == vehicle_type and day_num in r.get("days", []) and parse_store_list_text(r.get("storesText", ""))]
+    if not matched:
+        matched = [r for r in rules if r.get("vehicleType") == vehicle_type and parse_store_list_text(r.get("storesText", ""))][:1]
+    names = []
+    for r in matched:
+        for n in parse_store_list_text(r.get("storesText", "")):
+            if n not in names:
+                names.append(n)
+    if not names:
+        names = ["", "", "", ""]
+    return [
+        {
+            "id": f"st_{prefix}_{i}",
+            "name": name,
+            "arriveTime": "",
+            "boxes": "",
+            "exposedBoxes": "",
+            "transferBoxes": "",
+            "otherBoxes": "",
+            "recycleTransfer": "",
+            "recycleDoc": "",
+            "recycleBasket": "",
+            "recycleBoxes": "",
+        }
+        for i, name in enumerate(names)
+    ]
+
+
+def is_vehicle_configured(v: dict) -> bool:
+    return any(str(v.get(k, "")).strip() for k in ("plate", "driver", "tonnage", "capacity", "freight"))
+
+
+def create_default_routes(date_str: str, warehouse: str, wh_cfg: dict):
+    day_num, _ = get_weekday_info(date_str)
+    if day_num == 0:
+        return []
+    dist_list = wh_cfg.get("distributors") or []
+    default_dist = dist_list[0] if dist_list else "創新"
+    stacking = wh_cfg.get("defaultStacking") or "00:30"
+    unloading = wh_cfg.get("defaultUnloading") or "00:30"
+    hist_freight = FREIGHT_IMPORT_MAP.get(date_str) if warehouse == "正光" else None
+    hist_freight_str = str(hist_freight["unitPrice"]) if hist_freight else ""
+
+    def pick_active(v_list):
+        configured = [(i, v) for i, v in enumerate(v_list or []) if is_vehicle_configured(v)]
+        if not configured:
+            return [(0, (v_list or [{}])[0])]
+        return [(i, v) for i, v in configured if not v.get("startDate") or str(v["startDate"]) <= date_str]
+
+    normal_list = pick_active(wh_cfg.get("normalVehicles", []))
+    gdp_list = [] if (day_num == 6 or (hist_freight and hist_freight["trips"] == 1)) else pick_active(wh_cfg.get("gdpVehicles", []))
+
+    routes = []
+    seq = 1
+    for v_type, v_items in [("常溫車", normal_list), ("GDP溫控車", gdp_list)]:
+        for idx, _ in v_items:
+            rid = f"route_{'norm' if v_type == '常溫車' else 'gdp'}_{date_str}_{warehouse}_{seq}"
+            routes.append({
+                "id": rid,
+                "routeNo": str(seq),
+                "vehicleType": v_type,
+                "vehicleIndex": idx,
+                "distributor": default_dist,
+                "receiveDate": date_str,
+                "customCapacity": "",
+                "departTime": "",
+                "arriveXiushui": "",
+                "departXiushui": "",
+                "arriveFirstStore": "",
+                "returnDaduTime": "",
+                "stackingDuration": stacking,
+                "unloadingDuration": unloading,
+                "manualOverrides": {
+                    "actualBoxes": "",
+                    "firstStoreTime": "",
+                    "lastStoreTime": "",
+                    "toFirstStoreDuration": "",
+                    "toXiushuiDuration": "",
+                    "xiushuiToFirstDuration": "",
+                    "returnDaduDuration": "",
+                    "mileage": "",
+                    "freight": hist_freight_str,
+                    "manualOverload": False,
+                },
+                "stores": get_scheduled_stores(date_str, v_type, wh_cfg, f"{date_str}_{warehouse}_{seq}"),
+            })
+            seq += 1
+    return routes
+
+
+def load_daily_routes(date_str: str, warehouse: str, wh_cfg: dict):
+    store = init_storage()
+    conn = store["sqlite"]
+    doc_id = f"{date_str}_{warehouse}"
+
+    if store["mode"] == "firebase" and store["firestore"]:
+        try:
+            snap = store["firestore"].collection("pharma_daily").document(doc_id).get()
+            if snap.exists:
+                routes = json.loads(snap.to_dict().get("routesJson", "[]"))
+                conn.execute("INSERT OR REPLACE INTO daily_routes VALUES (?, ?, ?)", (date_str, warehouse, json.dumps(routes, ensure_ascii=False)))
+                conn.commit()
+                return routes
+        except Exception:
+            pass
+
+    cur = conn.execute("SELECT routes_json FROM daily_routes WHERE date_str=? AND warehouse=?", (date_str, warehouse)).fetchone()
+    if cur:
+        return json.loads(cur[0])
+    return create_default_routes(date_str, warehouse, wh_cfg)
+
+
+def save_daily_routes(date_str: str, warehouse: str, routes: list):
+    store = init_storage()
+    conn = store["sqlite"]
+    payload = json.dumps(routes, ensure_ascii=False)
+    conn.execute("INSERT OR REPLACE INTO daily_routes VALUES (?, ?, ?)", (date_str, warehouse, payload))
+    conn.commit()
+
+    if store["mode"] == "firebase" and store["firestore"]:
+        try:
+            store["firestore"].collection("pharma_daily").document(f"{date_str}_{warehouse}").set({
+                "dateStr": date_str,
+                "warehouse": warehouse,
+                "routesJson": payload,
+                "updatedAt": time.time(),
+            }, merge=True)
+        except Exception:
+            pass
+
+
+def list_saved_dates():
+    store = init_storage()
+    conn = store["sqlite"]
+    rows = conn.execute("SELECT DISTINCT date_str FROM daily_routes").fetchall()
+    dates = {r[0] for r in rows}
+    if store["mode"] == "firebase" and store["firestore"]:
+        try:
+            for d in store["firestore"].collection("pharma_daily").stream():
+                data = d.to_dict()
+                if data.get("dateStr"):
+                    dates.add(data["dateStr"])
+        except Exception:
+            pass
+    return sorted(dates)
+
+
+def save_media_item(kind: str, date_str: str, warehouse: str, route_no: str, vehicle_type: str, store_name: str, raw_bytes: bytes):
+    store = init_storage()
+    conn = store["sqlite"]
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    img.thumbnail((1280, 1280))
+    buf = io.BytesIO()
+    fmt = "PNG" if kind == "signature" else "JPEG"
+    img.save(buf, format=fmt, quality=75)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    ts = time.time()
+    item_id = f"sg_{date_str}_{warehouse}_{route_no}_{store_name}" if kind == "signature" else f"ph_{int(ts*1000)}"
+    conn.execute(
+        "INSERT OR REPLACE INTO media_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (item_id, kind, date_str, warehouse, str(route_no), vehicle_type, store_name, b64, ts),
+    )
+    conn.commit()
+    if store["mode"] == "firebase" and store["firestore"]:
+        try:
+            store["firestore"].collection("pharma_media").document(item_id).set({
+                "id": item_id, "kind": kind, "dateStr": date_str, "warehouse": warehouse,
+                "routeNo": str(route_no), "vehicleType": vehicle_type, "storeName": store_name,
+                "dataB64": b64, "createdAt": ts,
+            })
+        except Exception:
+            pass
+
+
+def query_media_items(start_date: str, end_date: str, warehouse: str = "全選", vehicle_type: str = "全選"):
+    store = init_storage()
+    conn = store["sqlite"]
+    sql = "SELECT id, kind, date_str, warehouse, route_no, vehicle_type, store_name, data_b64, created_at FROM media_items WHERE date_str>=? AND date_str<=?"
+    params = [start_date, end_date]
+    if warehouse != "全選":
+        sql += " AND warehouse=?"
+        params.append(warehouse)
+    if vehicle_type != "全選":
+        sql += " AND vehicle_type=?"
+        params.append(vehicle_type)
+    sql += " ORDER BY date_str DESC, created_at DESC"
+    rows = conn.execute(sql, params).fetchall()
+    return [
+        {"id": r[0], "kind": r[1], "dateStr": r[2], "warehouse": r[3], "routeNo": r[4], "vehicleType": r[5], "storeName": r[6], "dataB64": r[7], "createdAt": r[8]}
+        for r in rows
+    ]
+
+
+def delete_media_item(item_id: str):
+    store = init_storage()
+    store["sqlite"].execute("DELETE FROM media_items WHERE id=?", (item_id,))
+    store["sqlite"].commit()
+    if store["mode"] == "firebase" and store["firestore"]:
+        try:
+            store["firestore"].collection("pharma_media").document(item_id).delete()
+        except Exception:
+            pass
+
+
+# ==========================================
+# 實際道路里程與核心指標運算
+# ==========================================
+def parse_store_coords_text(text: str):
+    res = {}
+    for line in re.split(r"[\n;；]+", str(text or "")):
+        m = re.match(r"^(.+?)\s*[=＝:：]\s*(-?\d+(?:\.\d+)?)\s*[,，\s]\s*(-?\d+(?:\.\d+)?)$", line.strip())
+        if m:
+            lat, lng = float(m.group(2)), float(m.group(3))
+            if abs(lat) <= 90 and abs(lng) <= 180:
+                res[m.group(1).strip()] = {"lat": lat, "lng": lng}
+    return res
+
+
+def resolve_stop_node(store_name: str, wh_cfg: dict):
+    name = str(store_name or "").strip()
+    if not name:
+        return None
+    custom = parse_store_coords_text(wh_cfg.get("storeCoords", ""))
+    if name in custom:
+        return {"key": f"C:{name}", "label": name, **custom[name]}
+    for cname, pos in custom.items():
+        if len(cname) >= 2 and (cname in name or name in cname):
+            return {"key": f"C:{cname}", "label": cname, **pos}
+    for k, node in LOCATION_NODES.items():
+        if k in ("DADU", "XIUSHUI"):
+            continue
+        if any(kw in name for kw in node["keywords"]):
+            return {"key": k, "label": node["label"], "lat": node["lat"], "lng": node["lng"]}
+    return None
+
+
+def haversine_km(a, b) -> float:
+    r_lat1, r_lat2 = math.radians(a["lat"]), math.radians(b["lat"])
+    d_lat = math.radians(b["lat"] - a["lat"])
+    d_lng = math.radians(b["lng"] - a["lng"])
+    h = math.sin(d_lat / 2) ** 2 + math.cos(r_lat1) * math.cos(r_lat2) * math.sin(d_lng / 2) ** 2
+    return 2 * 6371.0 * math.asin(min(1.0, math.sqrt(h)))
+
+
+def get_road_mileage(chain: list):
+    if len(chain) < 2:
+        return 0.0, "尚無可辨識門市路線"
+    chain_key = "|".join(f"{n['lat']:.5f},{n['lng']:.5f}" for n in chain)
+    labels = " → ".join(n["label"] for n in chain)
+    conn = init_storage()["sqlite"]
+    row = conn.execute("SELECT km FROM road_km_cache WHERE chain_key=?", (chain_key,)).fetchone()
+    if row:
+        km = round(float(row[0]), 1)
+        return km, f"{labels}（實際道路 {km} km）"
+    try:
+        coords = ";".join(f"{n['lng']},{n['lat']}" for n in chain)
+        resp = requests.get(f"https://router.project-osrm.org/route/v1/driving/{coords}?overview=false", timeout=3.5)
+        if resp.ok:
+            data = resp.json()
+            meters = data.get("routes", [{}])[0].get("distance")
+            if data.get("code") == "Ok" and isinstance(meters, (int, float)):
+                km = round(meters / 1000.0, 1)
+                conn.execute("INSERT OR REPLACE INTO road_km_cache VALUES (?, ?)", (chain_key, km))
+                conn.commit()
+                return km, f"{labels}（實際道路 {km} km）"
+    except Exception:
+        pass
+    est = round(sum(haversine_km(chain[i], chain[i + 1]) for i in range(len(chain) - 1)) * 1.32, 1)
+    return est, f"{labels}（估算 {est} km）"
+
+
+def compute_route_metrics(route: dict, wh_cfg: dict, warehouse_name: str = ""):
+    is_normal = route.get("vehicleType") == "常溫車"
+    v_list = wh_cfg.get("normalVehicles" if is_normal else "gdpVehicles") or []
+    v_idx = route.get("vehicleIndex", 0)
+    v_meta = v_list[v_idx] if 0 <= v_idx < len(v_list) else (v_list[0] if v_list else {})
+    ov = route.get("manualOverrides") or {}
+
+    default_cap = safe_int(v_meta.get("capacity")) if str(v_meta.get("capacity", "")).strip() else (120 if is_normal else 100) if warehouse_name == "正光" else 0
+    capacity = safe_int(route.get("customCapacity")) if str(route.get("customCapacity", "")).strip() else default_cap
+
+    sum_boxes = sum_exp = sum_trf = sum_oth = sum_rec = sum_rec_t = sum_rec_d = sum_rec_b = 0
+    valid_times = []
+    computed_stores = []
+
+    for st_row in route.get("stores", []):
+        b1 = safe_int(st_row.get("boxes"))
+        b2 = safe_int(st_row.get("exposedBoxes"))
+        b3 = safe_int(st_row.get("transferBoxes"))
+        b4 = safe_int(st_row.get("otherBoxes"))
+        rt = safe_int(st_row.get("recycleTransfer"))
+        rd = safe_int(st_row.get("recycleDoc"))
+        rb = safe_int(st_row.get("recycleBasket"))
+        r_legacy = safe_int(st_row.get("recycleBoxes"))
+        r_total = (rt + rd + rb) if (rt + rd + rb) > 0 else r_legacy
+        row_total = b1 + b2 + b3 + b4
+
+        sum_boxes += b1
+        sum_exp += b2
+        sum_trf += b3
+        sum_oth += b4
+        sum_rec += r_total
+        sum_rec_t += rt
+        sum_rec_d += rd
+        sum_rec_b += rb
+
+        mins = parse_hhmm_to_minutes(st_row.get("arriveTime", ""))
+        if mins is not None:
+            valid_times.append((mins, normalize_time_input(st_row.get("arriveTime", ""))))
+        computed_stores.append({**st_row, "rowTotal": row_total, "recycleTotal": r_total})
+
+    stores_total = sum_boxes + sum_exp + sum_trf + sum_oth
+    actual_boxes = safe_int(ov.get("actualBoxes")) if str(ov.get("actualBoxes", "")).strip() else stores_total
+    load_rate_num = (actual_boxes / capacity * 100.0) if capacity > 0 else 0.0
+    load_rate_str = f"{load_rate_num:.1f}%"
+
+    valid_times.sort(key=lambda x: x[0])
+    auto_first = valid_times[0][1] if valid_times else ""
+    auto_last = valid_times[-1][1] if valid_times else ""
+
+    first_store_time = ov.get("firstStoreTime") if str(ov.get("firstStoreTime", "")).strip() else (auto_first or route.get("arriveFirstStore", ""))
+    last_store_time = ov.get("lastStoreTime") if str(ov.get("lastStoreTime", "")).strip() else auto_last
+
+    work_min = calc_diff_minutes(first_store_time, last_store_time) or 0
+    stacking_str = route.get("stackingDuration") or wh_cfg.get("defaultStacking") or "00:30"
+    stacking_min = parse_hhmm_to_minutes(stacking_str)
+    if stacking_min is None:
+        stacking_min = 30
+
+    # 至第一店 / 至秀水 / 秀水至第一店
+    auto_to_first = 0
+    if route.get("departTime") and route.get("arriveFirstStore"):
+        d = calc_diff_minutes(route["departTime"], route["arriveFirstStore"])
+        auto_to_first = d if d is not None else (parse_hhmm_to_minutes(route["arriveFirstStore"]) or 0)
+    elif route.get("departTime") and first_store_time:
+        auto_to_first = calc_diff_minutes(route["departTime"], first_store_time) or 0
+    to_first_str = ov.get("toFirstStoreDuration") if str(ov.get("toFirstStoreDuration", "")).strip() else format_minutes_to_hhmm(auto_to_first)
+    to_first_min = parse_hhmm_to_minutes(to_first_str) or 0
+
+    auto_to_xs = 0
+    if route.get("departTime") and route.get("arriveXiushui"):
+        d = calc_diff_minutes(route["departTime"], route["arriveXiushui"])
+        auto_to_xs = d if d is not None else (parse_hhmm_to_minutes(route["arriveXiushui"]) or 0)
+    to_xs_str = ov.get("toXiushuiDuration") if str(ov.get("toXiushuiDuration", "")).strip() else format_minutes_to_hhmm(auto_to_xs)
+    to_xs_min = parse_hhmm_to_minutes(to_xs_str) or 0
+
+    auto_xs_first = 0
+    target_first = route.get("arriveFirstStore") or first_store_time
+    if route.get("departXiushui") and target_first:
+        auto_xs_first = calc_diff_minutes(route["departXiushui"], target_first) or 0
+    elif route.get("arriveXiushui") and target_first:
+        auto_xs_first = calc_diff_minutes(route["arriveXiushui"], target_first) or 0
+    xs_first_str = ov.get("xiushuiToFirstDuration") if str(ov.get("xiushuiToFirstDuration", "")).strip() else format_minutes_to_hhmm(auto_xs_first)
+    xs_first_min = parse_hhmm_to_minutes(xs_first_str) or 0
+
+    auto_ret_min = 0
+    if route.get("returnDaduTime"):
+        if last_store_time:
+            d = calc_diff_minutes(last_store_time, route["returnDaduTime"])
+            auto_ret_min = d if d is not None else (parse_hhmm_to_minutes(route["returnDaduTime"]) or 0)
         else:
-            L.ROAD_KM_CACHE[kid] = km
+            auto_ret_min = parse_hhmm_to_minutes(route["returnDaduTime"]) or 0
+    ret_str = ov.get("returnDaduDuration") if str(ov.get("returnDaduDuration", "")).strip() else format_minutes_to_hhmm(auto_ret_min)
+    ret_min = parse_hhmm_to_minutes(ret_str) or 0
+
+    unloading_str = route.get("unloadingDuration") or wh_cfg.get("defaultUnloading") or "00:30"
+    unloading_min = parse_hhmm_to_minutes(unloading_str)
+    if unloading_min is None:
+        unloading_min = 30
+
+    total_min = (
+        work_min + stacking_min + to_first_min + ret_min + unloading_min
+        if is_normal
+        else work_min + stacking_min + to_xs_min + xs_first_min + ret_min + unloading_min
+    )
+
+    # 里程
+    dadu = {"key": "DADU", **LOCATION_NODES["DADU"]}
+    xiushui = {"key": "XIUSHUI", **LOCATION_NODES["XIUSHUI"]}
+    passes_xs = (not is_normal) and (warehouse_name == "正光" or bool(route.get("arriveXiushui")) or bool(route.get("departXiushui")))
+    matched_nodes = []
+    for st_row in route.get("stores", []):
+        nd = resolve_stop_node(st_row.get("name", ""), wh_cfg)
+        if nd and (not matched_nodes or matched_nodes[-1]["key"] != nd["key"]):
+            matched_nodes.append(nd)
+    chain = [dadu] + ([xiushui] if passes_xs else []) + matched_nodes + [dadu] if matched_nodes else []
+    auto_km, route_desc = get_road_mileage(chain)
+    mileage = safe_float(ov.get("mileage")) if str(ov.get("mileage", "")).strip() else auto_km
+
+    # 運費
+    base_freight = safe_int(v_meta.get("freight")) if str(v_meta.get("freight", "")).strip() else (2500 if warehouse_name == "正光" else 0)
+    is_overload = (capacity > 0 and actual_boxes > capacity) or bool(ov.get("manualOverload"))
+    overload_extra = 2500 if warehouse_name == "正光" else (base_freight if base_freight > 0 else 2500)
+    auto_freight = base_freight + (overload_extra if is_overload else 0)
+    freight = safe_int(ov.get("freight")) if str(ov.get("freight", "")).strip() else auto_freight
+
+    return {
+        "isNormal": is_normal,
+        "vehicleMeta": v_meta,
+        "capacity": capacity,
+        "computedStores": computed_stores,
+        "sumBoxes": sum_boxes,
+        "sumExposed": sum_exp,
+        "sumTransfer": sum_trf,
+        "sumOther": sum_oth,
+        "sumRecycle": sum_rec,
+        "sumRecycleTransfer": sum_rec_t,
+        "sumRecycleDoc": sum_rec_d,
+        "sumRecycleBasket": sum_rec_b,
+        "storesTotalBoxes": stores_total,
+        "actualBoxes": actual_boxes,
+        "loadRateNum": load_rate_num,
+        "loadRateStr": load_rate_str,
+        "firstStoreTime": first_store_time,
+        "lastStoreTime": last_store_time,
+        "workDurationMin": work_min,
+        "workDurationStr": format_minutes_to_hhmm(work_min),
+        "stackingStr": stacking_str,
+        "toFirstStoreStr": to_first_str,
+        "toXiushuiStr": to_xs_str,
+        "xiushuiToFirstStr": xs_first_str,
+        "returnDaduStr": ret_str,
+        "unloadingStr": unloading_str,
+        "totalDurationMin": total_min,
+        "totalDurationStr": format_minutes_to_hhmm(total_min),
+        "autoMileage": auto_km,
+        "mileage": mileage,
+        "mileageRouteDesc": route_desc,
+        "isOverload": is_overload,
+        "overloadExtra": overload_extra,
+        "autoFreight": auto_freight,
+        "freight": freight,
+    }
+
+
+# ==========================================
+# 回報文字、回報 PNG 圖片與 Excel (.xlsx) 產生器
+# ==========================================
+def build_daily_report_text(date_str: str, computed_items: list) -> str:
+    md = f"{date_str[5:7]}/{date_str[8:10]}"
+    lines = [f"{md} 大肚運務課醫藥配送回報", "", "一、箱數／裝載"]
+    for r, m in computed_items:
+        lines.append(f"【{r['vehicleType']}】")
+        lines.append(f"實際 {m['actualBoxes']:,} 箱／車型 {m['capacity']:,} 箱")
+        lines.append(f"裝載率 {m['loadRateStr']}{'（爆量）' if m['isOverload'] else ''}")
+        lines.append(f"回收：調撥 {m['sumRecycleTransfer']:,} 箱,文件 {m['sumRecycleDoc']:,} 份,空籃 {m['sumRecycleBasket']:,} 個")
+    lines.append("＊回收不計入出貨箱數")
+
+    lines.extend(["", "二、各車時間／里程"])
+    for r, m in computed_items:
+        dep = r.get("departTime") or "--:--"
+        ret = r.get("returnDaduTime") or "--:--"
+        lines.append(f"【{r['vehicleType']}】")
+        lines.append(f"出發 {dep} → 返倉 {ret}")
+        lines.append(f"作業 {m['workDurationStr']}｜合計 {m['totalDurationStr']}")
+        lines.append(f"里程 {m['mileage']:.1f} km")
+
+    lines.extend(["", "三、運費／單箱成本"])
+    for r, m in computed_items:
+        per = f"{m['freight'] / m['actualBoxes']:.1f} 元／箱" if m["actualBoxes"] > 0 else "--"
+        extra = f"（含爆量加成 {m['overloadExtra']:,}）" if m["isOverload"] else ""
+        lines.append(f"【{r['vehicleType']}】")
+        lines.append(f"運費 {m['freight']:,} 元{extra},單箱 {per}")
+    if len(computed_items) > 1:
+        tot_fr = sum(m["freight"] for _, m in computed_items)
+        tot_bx = sum(m["actualBoxes"] for _, m in computed_items)
+        per_all = f"{tot_fr / tot_bx:.1f} 元／箱" if tot_bx > 0 else "--"
+        lines.append("【合計】")
+        lines.append(f"運費 {tot_fr:,} 元,單箱 {per_all}")
+    lines.append("＊單箱成本＝運費÷實際箱數")
+    return "\n".join(lines)
+
+
+@st.cache_resource
+def load_cjk_font(size: int):
+    candidates = [
+        "C:/Windows/Fonts/msjhbd.ttc",
+        "C:/Windows/Fonts/msjh.ttc",
+        "/System/Library/Fonts/PingFang.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/tmp/NotoSansTC-Regular.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
             try:
-                store.put_km(kid, km)
+                return ImageFont.truetype(path, size)
             except Exception:
                 pass
-            changed = True
-    return changed
-
-
-# ====================================================================== 登入畫面
-def in_app_browser() -> str:
-    """偵測 LINE / Facebook / Instagram 等 App 內建瀏覽器（常擋相機與檔案選取）。"""
+    # Linux 雲端環境自動下載繁體中文字型快取至 /tmp，避免圖片中文變方框
+    tmp_font = "/tmp/NotoSansTC-Regular.ttf"
     try:
-        ua = st.context.headers.get("User-Agent", "") or ""
+        url = "https://github.com/google/fonts/raw/main/ofl/notosanstc/NotoSansTC%5Bwght%5D.ttf"
+        r = requests.get(url, timeout=10)
+        if r.ok:
+            with open(tmp_font, "wb") as f:
+                f.write(r.content)
+            return ImageFont.truetype(tmp_font, size)
     except Exception:
-        return ""
-    import re as _re
-    for pat, name in ((r"\bLine/", "LINE"), (r"FBAN|FBAV|FB_IAB", "Facebook"), (r"Instagram", "Instagram"), (r"MicroMessenger", "微信")):
-        if _re.search(pat, ua, _re.I):
-            return name
-    return ""
+        pass
+    return ImageFont.load_default()
 
 
-def numeric_keypad_hack():
-    """讓手機點密碼欄時直接跳出數字鍵盤。"""
-    components.html("""<script>
-    (function(){var d=window.parent.document;function f(){d.querySelectorAll('input[type=password]').forEach(function(i){i.setAttribute('inputmode','numeric');i.setAttribute('pattern','[0-9]*');i.setAttribute('autocomplete','off');});}
-    f();new MutationObserver(f).observe(d.body,{childList:true,subtree:true});})();
-    </script>""", height=0)
+def render_report_image_bytes(text: str) -> bytes:
+    lines = [l.strip() for l in str(text or "").split("\n") if l.strip()]
+    title = lines[0] if lines else "醫藥配送回報"
+    cols_data = []
+    cur_col = None
+    for l in lines[1:]:
+        if re.match(r"^[一二三四五六]、", l):
+            cur_col = {"sec": l, "items": []}
+            cols_data.append(cur_col)
+        elif cur_col is not None:
+            cur_col["items"].append(l)
 
+    pad, gap, cw = 32, 24, 460
+    ncols = max(1, len(cols_data))
+    W = pad * 2 + ncols * cw + (ncols - 1) * gap
+    H = 680
+    img = Image.new("RGB", (W, H), "#f1f5f9")
+    draw = ImageDraw.Draw(img)
 
-def login_screen():
-    numeric_keypad_hack()
-    st.markdown("<h1 style='text-align:center;font-size:34px'>🚚 日翊大肚倉醫藥配送入口</h1>", unsafe_allow_html=True)
-    left, mid, right = st.columns([1, 2, 1])
-    with mid:
-        with st.form("login"):
-            ident = st.selectbox("身份", L.LOGIN_IDENTITIES, index=None, placeholder="請選擇登入身份")
-            pwd = st.text_input("密碼", type="password", placeholder="請登入密碼", max_chars=6)
-            st.caption("手機輸入數字密碼；右側眼睛圖示可顯示／隱藏密碼")
-            ok = st.form_submit_button("登入", width="stretch", type="primary")
-        if ok:
-            if not ident:
-                st.error("請先選擇登入身份")
-            elif not pwd:
-                st.error("請輸入登入密碼")
+    f_title = load_cjk_font(34)
+    f_sec = load_cjk_font(26)
+    f_head = load_cjk_font(24)
+    f_body = load_cjk_font(21)
+
+    draw.rectangle([0, 0, W, 96], fill="#0f766e")
+    draw.text((pad, 26), title, fill="#ffffff", font=f_title)
+
+    for idx, col in enumerate(cols_data):
+        x0 = pad + idx * (cw + gap)
+        y = 118
+        draw.rectangle([x0, y, x0 + 8, y + 32], fill="#0f766e")
+        draw.text((x0 + 18, y), col["sec"], fill="#134e4a", font=f_sec)
+        y += 48
+        for item in col["items"]:
+            if item.startswith("【"):
+                y += 8
+                is_tot = "合計" in item
+                draw.rounded_rectangle([x0, y, x0 + cw, y + 42], radius=10, fill="#ecfdf5" if is_tot else "#e2e8f0")
+                draw.text((x0 + 14, y + 8), item.strip("【】"), fill="#047857" if is_tot else "#0f172a", font=f_head)
+                y += 50
             else:
-                s = L.authenticate(ident, pwd)
-                if not s:
-                    st.error("身份或密碼錯誤，請重新輸入")
-                else:
-                    ss().session = s
-                    st.query_params["t"] = make_token(ident, pwd.strip())
-                    ss().nav = "運務士專區" if s["role"] != "admin" else "配送彙整表"
-                    st.rerun()
-        st.caption("☁ 雲端同步（Firestore）" if store.kind == "cloud" else "⚠ 本機模式：尚未設定雲端金鑰，資料不會多人同步")
+                color = "#64748b" if item.startswith("＊") else "#334155"
+                draw.text((x0 + 12, y), item, fill=color, font=f_body)
+                y += 34
+
+    draw.text((W // 2 - 90, H - 40), "日翊大肚運務課", fill="#94a3b8", font=f_body)
+    out = io.BytesIO()
+    img.save(out, format="PNG")
+    return out.getvalue()
 
 
-if not session:
-    login_screen()
-    st.stop()
+def build_xlsx_bytes(title: str, df: pd.DataFrame) -> bytes:
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "查詢結果"
 
+    ws.cell(row=1, column=1, value=title).font = Font(name="Microsoft JhengHei", size=12, bold=True)
+    header_fill = PatternFill("solid", fgColor="1E293B")
+    header_font = Font(name="Microsoft JhengHei", size=11, bold=True, color="FFFFFF")
+    body_font = Font(name="Microsoft JhengHei", size=11)
+    thin = Side(border_style="thin", color="CBD5E1")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
-# ====================================================================== 共用：資料存取
-cfgs, headers = load_config()
-TODAY = L.today_taipei()
+    for c_idx, col_name in enumerate(df.columns, start=1):
+        cell = ws.cell(row=2, column=c_idx, value=col_name)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.border = border
+        ws.column_dimensions[get_column_letter(c_idx)].width = 15
 
+    for r_idx, row in enumerate(df.itertuples(index=False), start=3):
+        for c_idx, val in enumerate(row, start=1):
+            cell = ws.cell(row=r_idx, column=c_idx, value=val)
+            cell.font = body_font
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = border
 
-def get_routes(date_str, wh):
-    saved = store.read_day(date_str, wh)
-    return L.filter_routes_for_session(L.resolve_routes(date_str, wh, saved, cfgs[wh]), session)
-
-
-def mutate_route(date_str, wh, route_id, fn):
-    """只修改指定路線（交易：讀雲端最新 → 修改 → 寫回），不覆蓋別人同時存的其他路線。"""
-    def apply(routes):
-        return [fn(r) if r["id"] == route_id else r for r in routes]
-    return store.mutate_day(date_str, wh, cfgs[wh], apply, by=session["label"])
-
-
-def mutate_routes(date_str, wh, fn):
-    return store.mutate_day(date_str, wh, cfgs[wh], fn, by=session["label"])
-
-
-def vehicle_chip(m):
-    cls = "chip-n" if m["isNormal"] else "chip-g"
-    return cls
-
-
-def route_title(r, m):
-    plate = m["vehicleMeta"].get("plate")
-    who = f"（{plate}・{m['vehicleMeta'].get('driver') or ''}）" if plate else ""
-    return f"路線 {r['routeNo']}・{r['vehicleType']}{who}"
-
-
-def to_int_str(v):
-    if v is None or (isinstance(v, float) and pd.isna(v)) or v == "":
-        return ""
-    try:
-        f = float(v)
-        return str(int(f)) if f == int(f) else str(f)
-    except (TypeError, ValueError):
-        return str(v)
-
-
-def stores_df(stores):
-    rows = []
-    for s in stores:
-        row = {"id": s["id"], "name": s.get("name", ""), "arriveTime": s.get("arriveTime", "")}
-        for k in ("boxes", "exposedBoxes", "transferBoxes", "otherBoxes", "recycleBoxes"):
-            v = s.get(k)
-            row[k] = float(L.num(v)) if v not in ("", None) else None
-        rows.append(row)
-    df = pd.DataFrame(rows, columns=["id"] + L.STORE_FIELDS)
-    for c in ("boxes", "exposedBoxes", "transferBoxes", "otherBoxes", "recycleBoxes"):
-        df[c] = pd.to_numeric(df[c], errors="coerce")
-    return df
-
-
-STORE_COLCFG = {
-    "id": None,
-    "name": st.column_config.TextColumn("藥局店名", width="medium"),
-    "arriveTime": st.column_config.TextColumn("到店時間", help="輸入 4 碼如 0830 會自動轉 08:30", width="small"),
-    "boxes": st.column_config.NumberColumn("箱數", min_value=0, step=1, format="%d", width="small"),
-    "exposedBoxes": st.column_config.NumberColumn("外露箱數", min_value=0, step=1, format="%d", width="small"),
-    "transferBoxes": st.column_config.NumberColumn("調撥箱數", min_value=0, step=1, format="%d", width="small"),
-    "otherBoxes": st.column_config.NumberColumn("其他", min_value=0, step=1, format="%d", width="small"),
-    "recycleBoxes": st.column_config.NumberColumn("回收", help="回收不計入合計箱數", min_value=0, step=1, format="%d", width="small"),
-}
-
-
-def df_to_rows(df):
-    rows = {}
-    order = []
-    for _, r in df.iterrows():
-        sid = r.get("id")
-        if sid is None or (isinstance(sid, float) and pd.isna(sid)) or sid == "":
-            sid = f"st_{int(time.time() * 1000)}_{uuid.uuid4().hex[:5]}"
-        row = {"id": sid, "name": str("" if pd.isna(r["name"]) else r["name"]).strip()}
-        row["arriveTime"] = L.normalize_time("" if pd.isna(r["arriveTime"]) else r["arriveTime"])
-        for k in ("boxes", "exposedBoxes", "transferBoxes", "otherBoxes", "recycleBoxes"):
-            row[k] = to_int_str(r[k])
-        rows[sid] = row
-        order.append(sid)
-    return rows, order
-
-
-def merge_store_changes(fresh_stores, orig_rows, new_rows, new_order):
-    """三方合併：只套用「這位使用者實際改的格子／新增／刪除」，不蓋掉別人同時改的其他格子。"""
-    out = []
-    by_id = {s["id"]: dict(s) for s in fresh_stores}
-    for s in fresh_stores:
-        sid = s["id"]
-        if sid in orig_rows and sid not in new_rows:
-            continue  # 使用者刪除了這列
-        cur = dict(s)
-        if sid in orig_rows and sid in new_rows:
-            for k in L.STORE_FIELDS:
-                if str(orig_rows[sid].get(k, "")) != str(new_rows[sid].get(k, "")):
-                    cur[k] = new_rows[sid][k]
-        out.append(cur)
-    for sid in new_order:
-        if sid not in orig_rows and sid not in by_id:
-            row = {k: v for k, v in new_rows[sid].items()}
-            out.append({**L.new_store(sid), **row})
-    return out
-
-
-def first_store_sync(old_stores, new_stores, route, explicit_first_changed):
-    """第一家店填入「到店時間」→ 自動帶入「至第一店時間」。"""
-    if explicit_first_changed or not new_stores:
-        return route
-    old_first = old_stores[0] if old_stores else None
-    new_first = new_stores[0]
-    new_t = str(new_first.get("arriveTime") or "").strip()
-    if not new_t:
-        return route
-    if old_first is None or old_first["id"] != new_first["id"] or str(old_first.get("arriveTime") or "") != new_t:
-        route = dict(route, arriveFirstStore=new_t)
-    return route
-
-
-TIME_FIELDS_NORMAL = [("departTime", "出發時間"), ("arriveFirstStore", "至第一店時間"), ("returnDaduTime", "返回大肚倉")]
-TIME_FIELDS_GDP = [("departTime", "出發時間"), ("arriveXiushui", "至秀水"), ("departXiushui", "秀水出發"),
-                   ("arriveFirstStore", "至第一店時間"), ("returnDaduTime", "返回大肚倉")]
-
-
-def route_entry_form(date_str, wh, route, metrics, ver_key, admin_extras=False):
-    """① 時間與箱數登錄（常溫／GDP 版面不同）；運務士專區與手輸專區共用，儲存後兩邊同步。"""
-    rid = route["id"]
-    ver = ss().get(f"ver_{rid}", 0)
-    fields = TIME_FIELDS_NORMAL if metrics["isNormal"] else TIME_FIELDS_GDP
-    orig_stores = route.get("stores", [])
-    with st.form(f"form_{ver_key}_{rid}_{ver}"):
-        st.markdown("**行車時間**（輸入 4 碼數字，如 0830 會自動轉為 08:30）")
-        cols = st.columns(len(fields))
-        newvals = {}
-        for col, (key, label) in zip(cols, fields):
-            hint = ""
-            if key == "arriveXiushui":
-                hint = f"工時 {metrics['toXiushuiStr']}"
-            if key == "arriveFirstStore":
-                hint = f"工時 {metrics['toFirstStoreStr'] if metrics['isNormal'] else metrics['xiushuiToFirstStr']}"
-            # key 帶入雲端目前值：別人更新該格時，本格自動換成最新值
-            newvals[key] = col.text_input(label, value=route.get(key) or "", key=f"t_{rid}_{key}_{ver}_{route.get(key) or ''}",
-                                          placeholder="例 0830", help=hint or None)
-        st.markdown("**藥局門市到店時間與箱數**（合計 ＝ 箱數＋外露＋調撥＋其他；回收不計入）")
-        df0 = stores_df(orig_stores)
-        edited = st.data_editor(df0, key=f"ed_{ver_key}_{rid}_{ver}", num_rows="dynamic", hide_index=True,
-                                column_config=STORE_COLCFG, width="stretch")
-        saved = st.form_submit_button("💾 儲存（同步雲端）", type="primary", width="stretch")
-    if saved:
-        new_rows, new_order = df_to_rows(edited)
-        orig_rows, _ = df_to_rows(df0)
-        changed_times = {k: L.normalize_time(v) for k, v in newvals.items() if L.normalize_time(v) != (route.get(k) or "")}
-
-        def fn(r):
-            old_stores = copy.deepcopy(r.get("stores", []))
-            r = dict(r)
-            r["stores"] = merge_store_changes(old_stores, orig_rows, new_rows, new_order)
-            r = first_store_sync(old_stores, r["stores"], r, "arriveFirstStore" in changed_times)
-            for k, v in changed_times.items():
-                r[k] = v
-            return r
-        mutate_route(date_str, wh, rid, fn)
-        ss()[f"ver_{rid}"] = ver + 1
-        toast("已儲存並同步雲端")
-        st.rerun()
-
-
-# ====================================================================== 運務士專區
-def route_summary_line(m):
-    over = "（含爆量加計）" if m["isOverload"] else ""
-    return (f"裝載率：{to_int_str(m['actualBoxes'])} / {to_int_str(m['capacity'])} 箱（{m['loadRateStr']}）　"
-            f"預估合計工時：{m['totalDurationStr']}　運費：{int(m['freight']):,} 元{over}")
-
-
-def render_driver(date_str):
-    wh_list = L.WAREHOUSES if is_admin() else [session["warehouse"]]
-    wh = wh_list[0]
-    if is_admin():
-        wh = st.radio("倉別", wh_list, index=wh_list.index("正光"), horizontal=True, key="drv_wh")
-    routes = get_routes(date_str, wh)
-    if not routes:
-        st.info("當日尚無您的配送路線" if not is_admin() else "當日預設不出車（尚無配送路線）")
-        return
-    metrics = {r["id"]: L.compute_metrics(r, cfgs[wh], wh) for r in routes}
-    if len(routes) > 1:
-        labels = {r["id"]: f"路線 {r['routeNo']}・{r['vehicleType']}" + (f"（{metrics[r['id']]['vehicleMeta'].get('plate')}）" if metrics[r['id']]['vehicleMeta'].get('plate') else "") for r in routes}
-        rid = st.radio("選擇路線", [r["id"] for r in routes], format_func=lambda x: labels[x], horizontal=True, key=f"drv_route_{wh}")
-    else:
-        rid = routes[0]["id"]
-    route = next(r for r in routes if r["id"] == rid)
-    m = metrics[rid]
-    chip = "chip-n" if m["isNormal"] else "chip-g"
-    st.markdown(f"<span class='chip {chip}'>{route_title(route, m)}</span>", unsafe_allow_html=True)
-    st.caption(route_summary_line(m))
-
-    st.markdown(f"<div class='sec {'sec-n' if m['isNormal'] else 'sec-g'}'>① 時間與箱數登錄</div>", unsafe_allow_html=True)
-    route_entry_form(date_str, wh, route, m, "drv")
-
-    st.markdown("<div class='sec'>② 拍照上傳（請選擇對應門市）</div>", unsafe_allow_html=True)
-    iab = in_app_browser()
-    if iab:
-        st.error(f"目前在「{iab}」內建瀏覽器開啟，可能無法拍照或簽名。請點右上角「⋯／分享」→「用 Safari 開啟」或「用 Chrome（Google）開啟」後再使用。")
-    render_photos(date_str, wh, route, m)
-
-    st.markdown("<div class='sec'>③ 門市人員簽名</div>", unsafe_allow_html=True)
-    render_signatures(date_str, wh, route, m)
-
-
-def two_tap(key, label, on_confirm, help_=None):
-    """兩次點擊確認（避免誤刪）：第一次變「確定刪除？」。"""
-    armed = ss().get("armed") == key
-    if st.button("確定刪除？" if armed else label, key=f"btn_{key}", type="primary" if armed else "secondary"):
-        if armed:
-            ss().armed = None
-            on_confirm()
-            st.rerun()
-        else:
-            ss().armed = key
-            st.rerun()
-
-
-def render_photos(date_str, wh, route, m):
-    base = M.media_base(date_str, wh, route, m["vehicleMeta"], session["label"])
-    photos = [p for p in store.list_media("photos", date_str, date_str)
-              if p["routeId"] == route["id"] and p["warehouse"] == wh]
-    photos.sort(key=lambda p: p.get("createdAt", 0))
-    with st.expander("🌐 iPhone 無法拍照／簽名？點此看設定方式"):
-        st.markdown(
-            "1. 請直接用 **Safari 或 Chrome（Google 瀏覽器）** 開啟本網頁，不要在 LINE、Facebook 等 App 內開啟。\n"
-            "2. iPhone「設定」→「Safari」→「相機」→ 選「詢問」或「允許」。\n"
-            "3. 第一次按拍照時，跳出「允許使用相機」請按「允許」。\n"
-            "4. 若已按過「不允許」：「設定」→「Safari」→「網站設定」→「相機」改為允許。\n"
-            "5. 使用 Chrome：「設定」→往下找到「Chrome」→ 開啟「相機」與「照片」權限。\n"
-            "6. 也可改用「選擇照片（可多選）」→ 從相簿選取或拍照。")
-    store_ids = {s["id"] for s in route.get("stores", [])}
-    groups = [(s, f"{i + 1}. {s.get('name') or '（未填店名）'}") for i, s in enumerate(route.get("stores", []))]
-    orphans = [p for p in photos if p.get("storeId") not in store_ids]
-    if not groups:
-        st.info("請先在上方新增藥局店名")
-    for store_row, title in groups + ([(None, "其他（未對應門市）")] if orphans else []):
-        items = [p for p in photos if (p.get("storeId") == store_row["id"] if store_row else p.get("storeId") not in store_ids)]
-        with st.expander(f"{title}　（已上傳 {len(items)} 張）", expanded=bool(store_row) and len(groups) <= 3):
-            if store_row:
-                nk = ss().setdefault("upn", {}).get(f"{route['id']}_{store_row['id']}", 0)
-                c1, c2 = st.columns(2)
-                with c1:
-                    files = st.file_uploader("📁 選擇照片（可多選／iPhone 可選拍照）", accept_multiple_files=True,
-                                             type=["jpg", "jpeg", "png", "heic", "heif", "webp"],
-                                             key=f"fu_{route['id']}_{store_row['id']}_{nk}")
-                    if files and st.button(f"上傳 {len(files)} 張", key=f"fub_{route['id']}_{store_row['id']}_{nk}", type="primary"):
-                        ok = fail = 0
-                        last = ""
-                        bar = st.progress(0.0, text="上傳中（自動縮小畫素）…")
-                        for i, f in enumerate(files):
-                            try:
-                                comp = M.compress_image(f.getvalue())
-                                store.put_media("photos", M.new_photo(base, store_row, comp))
-                                ok += 1
-                            except Exception as e:  # noqa: BLE001
-                                fail += 1
-                                last = str(e)
-                            bar.progress((i + 1) / len(files), text=f"上傳中 {i + 1} / {len(files)}")
-                        ss()["upn"][f"{route['id']}_{store_row['id']}"] = nk + 1
-                        toast(f"已上傳 {ok} 張照片並同步雲端" + (f"，{fail} 張失敗（{last}）" if fail else ""))
-                        st.rerun()
-                with c2:
-                    cam = st.camera_input("📷 直接拍照", key=f"cam_{route['id']}_{store_row['id']}_{nk}")
-                    if cam is not None and st.button("上傳這張照片", key=f"camb_{route['id']}_{store_row['id']}_{nk}", type="primary"):
-                        try:
-                            comp = M.compress_image(cam.getvalue())
-                            store.put_media("photos", M.new_photo(base, store_row, comp))
-                            ss()["upn"][f"{route['id']}_{store_row['id']}"] = nk + 1
-                            toast("已上傳 1 張照片並同步雲端")
-                            st.rerun()
-                        except Exception as e:  # noqa: BLE001
-                            st.error(f"上傳失敗：{e}")
-            if items:
-                cols = st.columns(3)
-                for i, p in enumerate(items):
-                    with cols[i % 3]:
-                        st.image(M.data_url_to_bytes(p["dataUrl"]), caption=f"{M.clock(p['createdAt'])}", width="stretch")
-                        two_tap(f"ph_{p['id']}", "刪除", lambda pid=p["id"]: store.delete_media("photos", pid))
-
-
-def render_signatures(date_str, wh, route, m):
-    base = M.media_base(date_str, wh, route, m["vehicleMeta"], session["label"])
-    sigs = [s for s in store.list_media("signatures", date_str, date_str)
-            if s["routeId"] == route["id"] and s["warehouse"] == wh]
-    by_store = {s["storeId"]: s for s in sigs}
-    stores = route.get("stores", [])
-    st.caption(f"已簽 {sum(1 for s in stores if s['id'] in by_store)} / {len(stores)} 間")
-    todo = [s for s in stores if s["id"] not in by_store]
-    if todo:
-        pick = st.selectbox("選擇要簽名的門市", [s["id"] for s in todo],
-                            format_func=lambda sid: next((f"{i + 1}. {s.get('name') or '（未填店名）'}" for i, s in enumerate(stores) if s["id"] == sid), sid),
-                            key=f"sigpick_{route['id']}")
-        signer = st.text_input("簽名人姓名／職稱（選填）", key=f"signer_{route['id']}")
-        val = SIGNATURE_PAD(key=f"pad_{route['id']}_{pick}", default=None)
-        handled = ss().setdefault("sig_handled", {})
-        if isinstance(val, dict) and val.get("png") and handled.get(f"{route['id']}_{pick}") != val.get("nonce"):
-            handled[f"{route['id']}_{pick}"] = val.get("nonce")
-            srow = next(s for s in stores if s["id"] == pick)
-            store.put_media("signatures", M.new_signature(base, srow, val["png"], signer))
-            toast(f"已儲存「{srow.get('name') or '門市'}」簽名")
-            st.rerun()
-    else:
-        st.success("所有門市都已簽名")
-    for i, s in enumerate(stores):
-        sg = by_store.get(s["id"])
-        if not sg:
-            continue
-        c1, c2 = st.columns([3, 1])
-        with c1:
-            st.markdown(f"**{i + 1}. {s.get('name') or '（未填店名）'}**　✅ 已簽名　<span class='note'>{M.clock(sg['signedAt'])}"
-                        f"{'・' + sg['signerName'] if sg.get('signerName') else ''}</span>", unsafe_allow_html=True)
-            st.image(M.data_url_to_bytes(sg["dataUrl"]), width=260)
-        with c2:
-            two_tap(f"sg_{sg['id']}", "刪除重簽", lambda sid=sg["id"]: store.delete_media("signatures", sid))
-    orphan = [s for s in sigs if s["storeId"] not in {x["id"] for x in stores}]
-    for sg in orphan:
-        st.markdown(f"**{sg.get('storeName') or '（已移除門市）'}**　✅ 已簽名")
-        st.image(M.data_url_to_bytes(sg["dataUrl"]), width=220)
-        two_tap(f"sg_{sg['id']}", "刪除", lambda sid=sg["id"]: store.delete_media("signatures", sid))
-
-
-# ====================================================================== 配送彙整表
-SUMMARY_COLS = ["routeNo", "vehicleType", "distributor", "capacity", "actualBoxes", "loadRate", "firstStoreTime",
-                "lastStoreTime", "workDuration", "stackingDuration", "toFirstStoreDuration", "toXiushuiDuration",
-                "xiushuiToFirstDuration", "returnDaduDuration", "unloadingDuration", "totalDuration", "mileage", "freight"]
-
-
-def render_summary(date_str):
-    wh = st.radio("倉別分頁", L.WAREHOUSES, index=L.WAREHOUSES.index("正光"), horizontal=True, key="sum_wh")
-    routes = get_routes(date_str, wh)
-    ms = [L.compute_metrics(r, cfgs[wh], wh) for r in routes]
-    if km_sync(ms):
-        ms = [L.compute_metrics(r, cfgs[wh], wh) for r in routes]
-    st.markdown(f"**{L.slash(date_str)}（{L.weekday_label(date_str)}）　{wh}　配送彙整表**　<span class='note'>點表格格子可直接修改（清空＝恢復自動計算），按下方「儲存修改」</span>", unsafe_allow_html=True)
-    if not routes:
-        st.info("當日預設不出車（尚無配送路線）")
-    else:
-        rows = []
-        dist_opts = sorted(set(cfgs[wh].get("distributors", [])) | set(L.BASE_DISTRIBUTORS) | {r.get("distributor") for r in routes if r.get("distributor")})
-        for r, m in zip(routes, ms):
-            n = m["isNormal"]
-            rows.append({
-                "routeNo": r["routeNo"], "vehicleType": r["vehicleType"], "distributor": r.get("distributor") or "",
-                "capacity": to_int_str(m["capacity"]), "actualBoxes": to_int_str(m["actualBoxes"]), "loadRate": m["loadRateStr"],
-                "firstStoreTime": m["firstStoreTime"], "lastStoreTime": m["lastStoreTime"], "workDuration": m["workDurationStr"],
-                "stackingDuration": m["stackingStr"], "toFirstStoreDuration": m["toFirstStoreStr"] if n else "—",
-                "toXiushuiDuration": "—" if n else m["toXiushuiStr"], "xiushuiToFirstDuration": "—" if n else m["xiushuiToFirstStr"],
-                "returnDaduDuration": m["returnDaduStr"], "unloadingDuration": m["unloadingStr"],
-                "totalDuration": m["totalDurationStr"], "mileage": to_int_str(round(m["mileage"], 1)),
-                "freight": to_int_str(m["freight"]), "overload": bool(m["isOverload"]), "_id": r["id"],
-            })
-        df = pd.DataFrame(rows)
-        cc = {k: st.column_config.TextColumn(headers[k]) for k in SUMMARY_COLS}
-        cc["distributor"] = st.column_config.SelectboxColumn(headers["distributor"], options=dist_opts)
-        cc["overload"] = st.column_config.CheckboxColumn("爆量")
-        cc["_id"] = None
-        disabled = ["routeNo", "vehicleType", "loadRate", "workDuration", "totalDuration", "_id"] if is_admin() else True
-        ver = ss().get("sum_ver", 0)
-        edited = st.data_editor(df, key=f"sum_{wh}_{date_str}_{ver}", hide_index=True, width="stretch",
-                                column_config=cc, disabled=disabled,
-                                column_order=SUMMARY_COLS + ["overload"])
-        if any(m["mileageSource"] == "estimate" for m in ms):
-            st.caption("📍 里程「估算」＝尚未取得實際道路里程；系統會在背景向道路導航查詢並記住結果。" )
-        with st.expander("路線里程明細"):
-            for r, m in zip(routes, ms):
-                st.write(f"路線 {r['routeNo']}：{m['mileageRouteDesc']}")
-        # 當日總計
-        cap = sum(m["capacity"] for m in ms); act = sum(m["actualBoxes"] for m in ms)
-        wm = sum(m["workDurationMin"] for m in ms); tm = sum(m["totalDurationMin"] for m in ms)
-        mil = round(sum(m["mileage"] for m in ms) * 10) / 10; fr = sum(m["freight"] for m in ms)
-        t = st.columns(7)
-        for col, (lab, val) in zip(t, [("車型箱數", to_int_str(cap)), ("實際箱數", to_int_str(act)),
-                                       ("裝載率", f"{L.to_fixed(act / cap * 100, 1)}%" if cap > 0 else "0.0%"),
-                                       ("作業工時", L.fmt_minutes(wm)), ("合計工時", L.fmt_minutes(tm)),
-                                       ("里程(km)", L.fmt_num(mil)), ("運費(元)", f"{int(fr):,}")]):
-            col.metric("當日總計・" + lab, val)
-        if is_admin() and st.button("💾 儲存修改", key=f"sumsave_{wh}", type="primary"):
-            apply_summary_edits(date_str, wh, df, edited, routes)
-    if is_admin():
-        st.divider()
-        c1, c2, c3 = st.columns([1, 1, 2])
-        if c1.button("＋ 新增常溫車路線", width="stretch"):
-            add_route(date_str, wh, L.NORMAL)
-        if c2.button("＋ 新增GDP溫控車路線", width="stretch"):
-            add_route(date_str, wh, L.GDP)
-        with c3:
-            if routes:
-                pick = st.selectbox("刪除路線", [r["id"] for r in routes], index=None, placeholder="選擇要刪除的路線",
-                                    format_func=lambda x: next(f"路線 {r['routeNo']}・{r['vehicleType']}" for r in routes if r["id"] == x), key=f"delpick_{wh}")
-                if pick:
-                    two_tap(f"delroute_{pick}", "🗑 刪除這條路線", lambda p=pick: delete_route(date_str, wh, p))
-    with st.expander("工時公式說明"):
-        st.markdown("- 常溫車合計工時 ＝ 作業工時 ＋ 疊貨工時 ＋ 至第一店時間 ＋ 返回大肚倉 ＋ 下貨工時\n"
-                    "- GDP車合計工時 ＝ 作業工時 ＋ 疊貨工時 ＋ 至秀水時間 ＋ 秀水至第一店時間 ＋ 返回大肚倉 ＋ 下貨工時\n"
-                    "- 作業工時 ＝ 末店時間 − 首店時間；裝載率 ＝ 實際箱數 ÷ 車型箱數\n"
-                    "- 運費：依各倉設定運費帶入，爆量（實際箱數 > 車型箱數）自動加計一趟（正光 2500 元）")
-
-
-def apply_summary_edits(date_str, wh, df0, df1, routes):
-    changes = {}
-    for i in range(len(df0)):
-        rid = df0.loc[i, "_id"]
-        row = {}
-        for k in SUMMARY_COLS + ["overload"]:
-            a, b = df0.loc[i, k], df1.loc[i, k]
-            if str(a) != str(b) and b != "—" and a != "—":
-                row[k] = b
-        if row:
-            changes[rid] = row
-    if not changes:
-        toast("沒有修改", "ℹ️")
-        return
-
-    def fn(routes_):
-        out = []
-        for r in routes_:
-            ch = changes.get(r["id"])
-            if not ch:
-                out.append(r)
-                continue
-            r = copy.deepcopy(r)
-            ov = r.setdefault("manualOverrides", L.blank_overrides())
-            clean = lambda v: "" if (v is None or (isinstance(v, float) and pd.isna(v))) else str(v).strip()
-            tnorm = lambda v: L.normalize_time(clean(v))
-            for k, v in ch.items():
-                if k == "distributor":
-                    r["distributor"] = clean(v)
-                elif k == "capacity":
-                    r["customCapacity"] = clean(v)
-                elif k in ("actualBoxes", "mileage", "freight"):
-                    ov[k] = clean(v)
-                elif k in ("firstStoreTime", "lastStoreTime", "toFirstStoreDuration", "toXiushuiDuration",
-                           "xiushuiToFirstDuration", "returnDaduDuration"):
-                    ov[k] = tnorm(v)
-                elif k == "stackingDuration":
-                    r["stackingDuration"] = tnorm(v)
-                elif k == "unloadingDuration":
-                    r["unloadingDuration"] = tnorm(v)
-                elif k == "overload":
-                    ov["manualOverload"] = bool(v)
-            out.append(r)
-        return out
-    mutate_routes(date_str, wh, fn)
-    ss()["sum_ver"] = ss().get("sum_ver", 0) + 1
-    toast("已儲存並同步雲端")
-    st.rerun()
-
-
-def new_route_obj(date_str, wh, vtype, count):
-    cfg = cfgs[wh]
-    nxt = count + 1
-    return L.make_route(f"route_{int(time.time() * 1000)}_{uuid.uuid4().hex[:4]}", nxt, vtype, 0, cfg,
-                        L.scheduled_stores(date_str, vtype, cfg, f"new_{nxt}"), isManualAdd=True)
-
-
-def add_route(date_str, wh, vtype):
-    mutate_routes(date_str, wh, lambda routes: routes + [new_route_obj(date_str, wh, vtype, len(routes))])
-    toast(f"已新增{vtype}路線")
-    st.rerun()
-
-
-def delete_route(date_str, wh, rid):
-    mutate_routes(date_str, wh, lambda routes: [dict(r, routeNo=str(i + 1)) for i, r in enumerate([x for x in routes if x["id"] != rid])])
-    toast("已刪除該路線", "ℹ️")
-
-
-# ====================================================================== 手輸專區
-def render_manual(date_str):
-    wh = st.radio("倉別", L.WAREHOUSES, index=L.WAREHOUSES.index("正光"), horizontal=True, key="man_wh")
-    routes = get_routes(date_str, wh)
-    st.markdown(f"**{L.slash(date_str)}（{L.weekday_label(date_str)}）　{wh}　手輸專區（配送時間及箱數）**")
-    if not routes:
-        st.info("當日預設不出車（尚無手輸配送單），如臨時出車請按下方「新增」")
-    for r in routes:
-        m = L.compute_metrics(r, cfgs[wh], wh)
-        chip = "chip-n" if m["isNormal"] else "chip-g"
-        with st.expander(f"{route_title(r, m)}　｜　{route_summary_line(m)}", expanded=True):
-            top = st.columns([1, 1, 1, 2])
-            vt = top[0].selectbox("專車型", [L.NORMAL, L.GDP], index=0 if m["isNormal"] else 1, key=f"vt_{r['id']}_{r['vehicleType']}")
-            dist_opts = sorted(set(cfgs[wh].get("distributors", [])) | set(L.BASE_DISTRIBUTORS) | ({r['distributor']} if r.get('distributor') else set()))
-            dist = top[1].selectbox("配送商", dist_opts, index=dist_opts.index(r["distributor"]) if r.get("distributor") in dist_opts else 0, key=f"dist_{r['id']}_{r.get('distributor')}")
-            rd = top[2].text_input("進貨日（空白＝與配送日相同）", value=r.get("receiveDate") or "", key=f"rd_{r['id']}_{r.get('receiveDate') or ''}", placeholder="YYYY-MM-DD")
-            if (vt != r["vehicleType"]) or (dist != r.get("distributor")) or (rd.strip() != (r.get("receiveDate") or "")):
-                if top[3].button("套用專車型／配送商／進貨日", key=f"apply_{r['id']}"):
-                    def fn(x, vt=vt, dist=dist, rd=rd.strip()):
-                        x = dict(x)
-                        if vt != x["vehicleType"]:
-                            has_box = any(L.num(s.get(k)) > 0 for s in x.get("stores", []) for k in ("boxes", "exposedBoxes", "transferBoxes", "otherBoxes", "recycleBoxes"))
-                            x.update(vehicleType=vt, vehicleIndex=0, customCapacity="")
-                            if not has_box:
-                                x["stores"] = L.scheduled_stores(date_str, vt, cfgs[wh], x["id"])
-                        x["distributor"] = dist
-                        x["receiveDate"] = rd
-                        return x
-                    mutate_route(date_str, wh, r["id"], fn)
-                    toast("已套用")
-                    st.rerun()
-            route_entry_form(date_str, wh, r, m, "man", admin_extras=True)
-            rules = [x for x in cfgs[wh].get("scheduleRules", []) if L.parse_store_list(x.get("storesText"))]
-            if rules:
-                c1, c2 = st.columns([3, 1])
-                pick = c1.selectbox("套用排程店名", range(len(rules)), index=None, placeholder="選擇排程",
-                                    format_func=lambda i: rules[i].get("label") or rules[i]["vehicleType"], key=f"rule_{r['id']}")
-                if pick is not None and c2.button("套用", key=f"ruleb_{r['id']}"):
-                    rule = rules[pick]
-                    names = L.parse_store_list(rule["storesText"])
-                    mutate_route(date_str, wh, r["id"], lambda x, rule=rule, names=names: dict(
-                        x, vehicleType=rule["vehicleType"],
-                        stores=[L.new_store(f"st_{int(time.time() * 1000)}_{i}", n) for i, n in enumerate(names)]))
-                    toast(f"已套用「{rule.get('label') or rule['vehicleType']}」排程店名")
-                    st.rerun()
-            two_tap(f"mdel_{r['id']}", "🗑 刪除此路線", lambda rid=r["id"]: delete_route(date_str, wh, rid))
-    c1, c2 = st.columns(2)
-    if c1.button("＋ 新增常溫車手輸單", width="stretch"):
-        add_route(date_str, wh, L.NORMAL)
-    if c2.button("＋ 新增GDP溫控車手輸單", width="stretch"):
-        add_route(date_str, wh, L.GDP)
-
-
-# ====================================================================== 查詢區
-def query_df(rows):
-    cols = ["配送日", "進貨日", "倉別", "路線", "車型", "車牌", "運務士", "配送商", "車型箱數", "實際箱數", "裝載率",
-            "首店時間", "末店時間", "作業工時", "合計工時", "運費(元)"]
-    data = [[r["periodLabel"], r["receiveLabel"], r["warehouse"], r["routeNo"], r["vehicleType"], r["plate"], r["driver"],
-             r["distributor"], r["capacity"], r["actualBoxes"], r["loadRateStr"], r["firstStoreTime"], r["lastStoreTime"],
-             r["workDurationStr"], r["totalDurationStr"], r["freight"]] for r in rows]
-    return pd.DataFrame(data, columns=cols)
-
-
-def query_xlsx(rows, crit):
-    from openpyxl import Workbook
-    from openpyxl.styles import Alignment, Font, PatternFill
-    df = query_df(rows)
-    wb = Workbook(); ws = wb.active; ws.title = "查詢報表"
-    ws.append([f"醫藥配送彙整查詢報表（日別：{crit['granularity']}｜區間：{L.slash(crit['startDate'])} ~ {L.slash(crit['endDate'])}）"])
-    ws.append(list(df.columns))
-    for c in ws[2]:
-        c.font = Font(bold=True, color="FFFFFF"); c.fill = PatternFill("solid", fgColor="1E293B"); c.alignment = Alignment(horizontal="center")
-    for r in df.itertuples(index=False):
-        ws.append(list(r))
-    tc = sum(r["capacity"] for r in rows); ta = sum(r["actualBoxes"] for r in rows)
-    ws.append([f"查詢總計（共 {len(rows)} 筆）"] + [""] * 7 + [tc, ta, f"{L.to_fixed(ta / tc * 100, 1)}%" if tc > 0 else "0.0%", "-", "-",
-              L.fmt_minutes(sum(r["workDurationMin"] for r in rows)), L.fmt_minutes(sum(r["totalDurationMin"] for r in rows)),
-              sum(r["freight"] for r in rows)])
-    for c in ws[ws.max_row]:
-        c.font = Font(bold=True)
-    for col in ws.columns:
-        ws.column_dimensions[col[0].column_letter].width = 14
-    buf = io.BytesIO(); wb.save(buf)
+    buf = io.BytesIO()
+    wb.save(buf)
     return buf.getvalue()
 
 
-def render_query(date_str):
-    st.markdown("### 查詢條件")
-    c = st.columns(6)
-    start = c[0].date_input("起始日期", value=pd.Timestamp(L.add_days(TODAY, -30)).date(), key="q_start")
-    end = c[1].date_input("結束日期", value=pd.Timestamp(TODAY).date(), key="q_end")
-    gran = c[2].selectbox("日別", ["日", "月"], key="q_gran")
-    vtype = c[3].selectbox("項目", ["全選", L.GDP, L.NORMAL], key="q_vt")
-    whs = c[4].selectbox("倉別", ["全選"] + L.WAREHOUSES, key="q_wh")
-    all_d = sorted(set(L.BASE_DISTRIBUTORS) | {d for w in L.WAREHOUSES for d in cfgs[w].get("distributors", [])})
-    dist = c[5].selectbox("配送商", ["全選"] + all_d, key="q_dist")
-    crit = {"startDate": str(start), "endDate": str(end), "granularity": gran, "vehicleType": vtype, "warehouse": whs, "distributor": dist}
-    saved = store.list_days(crit["startDate"], crit["endDate"])
-    rows = L.build_query_rows(saved, cfgs, crit, date_str, TODAY, session)
-    st.markdown(f"**查詢結果：共 {len(rows)} 筆**")
-    df = query_df(rows)
-    st.dataframe(df, width="stretch", hide_index=True)
-    if rows:
-        tc = sum(r["capacity"] for r in rows); ta = sum(r["actualBoxes"] for r in rows)
-        t = st.columns(5)
-        t[0].metric("車型箱數合計", to_int_str(tc)); t[1].metric("實際箱數合計", to_int_str(ta))
-        t[2].metric("平均裝載率", f"{L.to_fixed(ta / tc * 100, 1)}%" if tc > 0 else "0.0%")
-        t[3].metric("合計工時", L.fmt_minutes(sum(r["totalDurationMin"] for r in rows)))
-        t[4].metric("運費合計(元)", f"{int(sum(r['freight'] for r in rows)):,}")
-        st.download_button("⬇ 下載 EXCEL", query_xlsx(rows, crit), file_name=f"醫藥配送查詢_{crit['startDate']}_{crit['endDate']}.xlsx",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    render_media_query(crit)
+# ==========================================
+# 歷史資料一鍵匯入處理
+# ==========================================
+def run_history_import(overwrite: bool = False):
+    configs, _ = load_global_state()
+    wh = "正光"
+    wh_cfg = configs[wh]
+    by_date = {}
+    for item in HISTORY_IMPORT_DATA:
+        by_date.setdefault(item["d"], []).append(item)
 
-
-def render_media_query(crit):
-    st.markdown("### 照片與簽名查詢")
-    photos = store.list_media("photos", crit["startDate"], crit["endDate"])
-    sigs = store.list_media("signatures", crit["startDate"], crit["endDate"])
-    wh_f = lambda x: crit["warehouse"] == "全選" or x["warehouse"] == crit["warehouse"]
-    vt_f = lambda x: crit["vehicleType"] == "全選" or x["vehicleType"] == crit["vehicleType"]
-    photos = [p for p in photos if wh_f(p) and vt_f(p)]
-    sigs = [s for s in sigs if wh_f(s) and vt_f(s)]
-    names = sorted({x.get("storeName") for x in photos + sigs if x.get("storeName")})
-    f1, f2 = st.columns(2)
-    store_f = f1.selectbox("門市", ["全部門市"] + names, key="mq_store")
-    type_f = f2.selectbox("車型", ["全部車型", L.NORMAL, L.GDP], key="mq_type")
-    keep = lambda x: (store_f == "全部門市" or x.get("storeName") == store_f) and (type_f == "全部車型" or x["vehicleType"] == type_f)
-    photos = sorted([p for p in photos if keep(p)], key=lambda p: (p["dateStr"], p["createdAt"]))
-    sigs = sorted([s for s in sigs if keep(s)], key=lambda s: (s["dateStr"], s["signedAt"]))
-    st.caption(f"照片 {len(photos)} 張・簽名 {len(sigs)} 份")
-
-    def zip_bytes(items, namer):
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
-            for i, it in enumerate(items):
-                z.writestr(namer(it, i), M.data_url_to_bytes(it["dataUrl"]))
-        return buf.getvalue()
-
-    d1, d2 = st.columns(2)
-    if photos:
-        d1.download_button("⬇ 下載全部照片（ZIP）", zip_bytes(photos, lambda p, i: M.photo_file_name(p, i)), file_name="配送照片.zip", mime="application/zip")
-    if sigs:
-        d2.download_button("⬇ 下載全部簽名（ZIP）", zip_bytes(sigs, lambda s, i: M.signature_file_name(s)), file_name="門市簽名.zip", mime="application/zip")
-    if photos:
-        st.markdown("**照片**")
-        cols = st.columns(4)
-        for i, p in enumerate(photos[:80]):
-            with cols[i % 4]:
-                badge = "GDP" if p["vehicleType"] == L.GDP else "常溫"
-                st.image(M.data_url_to_bytes(p["dataUrl"]), width="stretch")
-                st.markdown(f"**{p.get('storeName') or '（未指定門市）'}** `{badge}`  \n{L.slash(p['dateStr'])} {M.clock(p['createdAt'])}・{p['warehouse']}・路線{p['routeNo']}")
-                st.download_button("下載", M.data_url_to_bytes(p["dataUrl"]), file_name=M.photo_file_name(p), mime="image/jpeg", key=f"dlp_{p['id']}")
-        if len(photos) > 80:
-            st.caption("僅顯示前 80 張，其餘請用「下載全部照片」。")
-    if sigs:
-        st.markdown("**簽名**")
-        cols = st.columns(4)
-        for i, s in enumerate(sigs[:80]):
-            with cols[i % 4]:
-                badge = "GDP" if s["vehicleType"] == L.GDP else "常溫"
-                st.image(M.data_url_to_bytes(s["dataUrl"]), width="stretch")
-                st.markdown(f"**{s.get('storeName') or '（門市）'}** `{badge}`  \n{L.slash(s['dateStr'])} {M.clock(s['signedAt'])}・{s['warehouse']}・{s['vehicleType']}・路線{s['routeNo']}"
-                            + (f"・{s['signerName']}" if s.get("signerName") else ""))
-                st.download_button("下載", M.data_url_to_bytes(s["dataUrl"]), file_name=M.signature_file_name(s), mime="image/png", key=f"dls_{s['id']}")
-
-
-# ====================================================================== 設定（車輛與排程、表格標題）
-def vehicle_rows(vs):
-    return pd.DataFrame([{"id": v["id"], "plate": v["plate"], "driver": v["driver"], "tonnage": v["tonnage"],
-                          "capacity": v["capacity"], "freight": v["freight"],
-                          "startDate": pd.Timestamp(v["startDate"]).date() if v.get("startDate") else None} for v in vs],
-                        columns=["id", "plate", "driver", "tonnage", "capacity", "freight", "startDate"])
-
-
-def rows_to_vehicles(df):
-    out = []
-    for _, r in df.iterrows():
-        sd = r["startDate"]
-        out.append({"id": r["id"] if isinstance(r["id"], str) and r["id"] else f"v_{int(time.time() * 1000)}_{uuid.uuid4().hex[:4]}",
-                    "plate": "" if pd.isna(r["plate"]) else str(r["plate"]).strip(),
-                    "driver": "" if pd.isna(r["driver"]) else str(r["driver"]).strip(),
-                    "tonnage": "" if pd.isna(r["tonnage"]) else str(r["tonnage"]).strip(),
-                    "capacity": "" if pd.isna(r["capacity"]) else str(r["capacity"]).strip(),
-                    "freight": "" if pd.isna(r["freight"]) else str(r["freight"]).strip(),
-                    "startDate": "" if (sd is None or pd.isna(sd)) else str(sd)})
-    return out
-
-
-VCOLS = {"id": None,
-         "plate": st.column_config.TextColumn("車牌"), "driver": st.column_config.TextColumn("運務士姓名"),
-         "tonnage": st.column_config.TextColumn("噸位"), "capacity": st.column_config.TextColumn("總裝載數（箱）"),
-         "freight": st.column_config.TextColumn("運費（元/台）"),
-         "startDate": st.column_config.DateColumn("開始日期", help="空白＝一直有效；新增專車從此日期開始計算")}
-
-
-def render_settings(date_str):
-    st.markdown("### 車輛參數與配送排程設定（多人雲端同步）")
-    wh = st.radio("設定倉別", L.WAREHOUSES, index=L.WAREHOUSES.index("正光"), horizontal=True, key="set_wh")
-    cfg = cfgs[wh]
-    ver = ss().get("set_ver", 0)
-    with st.form(f"setform_{wh}_{ver}"):
-        st.markdown("**常溫車設定**（可在表格最下方空白列新增專車；開始日期可空白）")
-        nv = st.data_editor(vehicle_rows(cfg["normalVehicles"]), key=f"nv_{wh}_{ver}", num_rows="dynamic", hide_index=True,
-                            column_config=VCOLS, width="stretch")
-        st.markdown("**GDP溫控車設定**")
-        gv = st.data_editor(vehicle_rows(cfg["gdpVehicles"]), key=f"gv_{wh}_{ver}", num_rows="dynamic", hide_index=True,
-                            column_config=VCOLS, width="stretch")
-        st.markdown("**配送排程店名**（用「、」分隔店名）")
-        rules = []
-        for i, r in enumerate(cfg["scheduleRules"]):
-            rc = st.columns([2, 1, 2, 4])
-            label = rc[0].text_input("說明", value=r["label"], key=f"rl_{wh}_{ver}_{i}")
-            vt = rc[1].selectbox("車型", [L.NORMAL, L.GDP], index=0 if r["vehicleType"] == L.NORMAL else 1, key=f"rv_{wh}_{ver}_{i}")
-            days = rc[2].multiselect("星期", [1, 2, 3, 4, 5, 6, 0], default=r["days"], format_func=lambda d: L.WEEKDAY_LABELS[d], key=f"rd_{wh}_{ver}_{i}")
-            txt = rc[3].text_input("店名", value=r["storesText"], key=f"rs_{wh}_{ver}_{i}")
-            rules.append({"id": r["id"], "label": label, "vehicleType": vt, "days": days, "storesText": txt})
-        dist = st.text_input("配送商（用「、」分隔）", value="、".join(cfg["distributors"]), key=f"ds_{wh}_{ver}")
-        c1, c2 = st.columns(2)
-        stack = c1.text_input("預設疊貨工時", value=cfg["defaultStacking"], key=f"sk_{wh}_{ver}", placeholder="00:30")
-        unl = c2.text_input("預設下貨工時", value=cfg["defaultUnloading"], key=f"ul_{wh}_{ver}", placeholder="00:30")
-        coords = st.text_area("門市座標（每行：店名=緯度,經度；用於精準里程）", value=cfg["storeCoords"], key=f"co_{wh}_{ver}", height=100)
-        go = st.form_submit_button("💾 儲存並雲端同步", type="primary", width="stretch")
-    if go:
-        new_cfg = copy.deepcopy(cfgs)
-        new_cfg[wh] = {"normalVehicles": rows_to_vehicles(nv), "gdpVehicles": rows_to_vehicles(gv), "scheduleRules": rules,
-                       "distributors": L.parse_store_list(dist), "defaultStacking": L.normalize_time(stack) if stack.strip() else "",
-                       "defaultUnloading": L.normalize_time(unl) if unl.strip() else "", "storeCoords": coords}
-        # 偵測新增專車（先前未填寫、或全新的列）
-        items = []
-        for key, label in (("normalVehicles", L.NORMAL), ("gdpVehicles", L.GDP)):
-            for v in new_cfg[wh][key]:
-                if not L.is_vehicle_configured(v):
-                    continue
-                old = next((o for o in cfgs[wh][key] if o["id"] == v["id"]), None)
-                if old and L.is_vehicle_configured(old):
-                    continue
-                items.append({"wh": wh, "key": key, "label": label, "id": v["id"], "plate": v["plate"], "driver": v["driver"],
-                              "startDate": v["startDate"] or date_str})
-        if items:
-            ss().pending_cfg = {"cfg": new_cfg, "items": items}
-            st.rerun()
-        else:
-            save_configs(new_cfg, [], date_str)
-    pend = ss().get("pending_cfg")
-    if pend:
-        st.markdown("<div class='sec'>📅 新增專車：請選擇開始日期</div>", unsafe_allow_html=True)
-        st.info("新增的專車將從所選日期開始出車並計算，該日期之前的資料不受影響。")
-        dates = {}
-        for it in pend["items"]:
-            dates[it["id"]] = st.date_input(f"{it['wh']}・{it['label']}・{it['plate'] or '（未填車牌）'}"
-                                            f"{'（' + it['driver'] + '）' if it['driver'] else ''}　開始日期",
-                                            value=pd.Timestamp(it["startDate"]).date(), key=f"nvd_{it['id']}")
-        b1, b2 = st.columns(2)
-        if b1.button("確認並儲存", type="primary", key="nv_confirm", width="stretch"):
-            for it in pend["items"]:
-                it["startDate"] = str(dates[it["id"]])
-                for v in pend["cfg"][it["wh"]][it["key"]]:
-                    if v["id"] == it["id"]:
-                        v["startDate"] = it["startDate"]
-            ss().pending_cfg = None
-            save_configs(pend["cfg"], pend["items"], date_str)
-        if b2.button("取消", key="nv_cancel", width="stretch"):
-            ss().pending_cfg = None
-            st.rerun()
-    st.divider()
-    st.markdown("### 配送彙整表 18 個欄位標題")
-    with st.form("hdrform"):
-        cols = st.columns(3)
-        new_h = {}
-        for i, k in enumerate(L.SUMMARY_HEADER_KEYS):
-            new_h[k] = cols[i % 3].text_input(L.DEFAULT_SUMMARY_HEADERS[k], value=headers[k], key=f"hd_{k}")
-        if st.form_submit_button("💾 儲存標題", type="primary"):
-            store.save_config(cfgs, {k: (v or "").strip() or L.DEFAULT_SUMMARY_HEADERS[k] for k, v in new_h.items()}, by=session["label"])
-            toast("表格標題已更新並雲端同步")
-            st.rerun()
-
-
-def save_configs(new_cfg, items, date_str):
-    new_cfg = L.normalize_all_configs(new_cfg)
-    store.save_config(new_cfg, headers, by=session["label"])
-    dn = L.weekday_num(date_str)
-    for wh in L.WAREHOUSES:
-        ncfg = new_cfg[wh]
-
-        def fn(existing, wh=wh, ncfg=ncfg):
-            merged = []
-            for vtype, vehicles in ((L.NORMAL, ncfg["normalVehicles"]), (L.GDP, ncfg["gdpVehicles"])):
-                scheduled = dn != 0 if vtype == L.NORMAL else (dn != 0 and dn != 6)
-                any_conf = any(L.is_vehicle_configured(v) for v in vehicles)
-                active_idx = [i for i, v in enumerate(vehicles) if L.is_vehicle_configured(v) and L.is_vehicle_active_on(v, date_str)]
-                same = [r for r in existing if r["vehicleType"] == vtype]
-                target = max(len(active_idx), len(same) if same else (0 if any_conf else 1)) if scheduled else len(same)
-                dist = ncfg["distributors"][0] if ncfg["distributors"] else "創新"
-                for i in range(target):
-                    vi = active_idx[i] if i < len(active_idx) else i
-                    if i < len(same):
-                        old = same[i]
-                        entered = any(str(s.get("arriveTime") or "").strip() or any(L.num(s.get(k)) > 0 for k in ("boxes", "exposedBoxes", "transferBoxes", "otherBoxes", "recycleBoxes")) for s in old.get("stores", []))
-                        merged.append({**old, "vehicleIndex": vi, "distributor": old.get("distributor") or dist,
-                                       "stackingDuration": ncfg["defaultStacking"] or old.get("stackingDuration") or "00:30",
-                                       "unloadingDuration": ncfg["defaultUnloading"] or old.get("unloadingDuration") or "00:30",
-                                       "stores": old["stores"] if entered else L.scheduled_stores(date_str, vtype, ncfg, old["id"])})
-                    else:
-                        merged.append(L.make_route(f"route_{vtype}_{date_str}_{wh}_{i}_{int(time.time() * 1000)}", 1, vtype, vi, ncfg,
-                                                   L.scheduled_stores(date_str, vtype, ncfg, f"{date_str}_{wh}_{i}")))
-            return [dict(r, routeNo=str(i + 1)) for i, r in enumerate(merged)]
-        store.mutate_day(date_str, wh, new_cfg[wh], fn, by=session["label"])
-    # 新增專車：已存檔且日期 >= 開始日期的日子補上該車路線（其他日期不受影響）
-    for it in items:
-        lst = new_cfg[it["wh"]][it["key"]]
-        vidx = next((i for i, v in enumerate(lst) if v["id"] == it["id"]), None)
-        if vidx is None:
-            continue
-        for (d, w), saved in store.list_days(it["startDate"], None).items():
-            if w != it["wh"] or d == date_str:
+    imported_count = 0
+    for d_str, items in sorted(by_date.items()):
+        routes = load_daily_routes(d_str, wh, wh_cfg)
+        used_ids = set()
+        for idx, it in enumerate(items):
+            vtype = it["v"]
+            target = next((r for r in routes if r["vehicleType"] == vtype and r["id"] not in used_ids), None)
+            has_data = target and any(safe_int(s.get("boxes")) > 0 or s.get("arriveTime") for s in target.get("stores", []))
+            if has_data and not overwrite:
+                used_ids.add(target["id"])
                 continue
-            if any(r["vehicleType"] == it["label"] and (r["vehicleIndex"] if isinstance(r.get("vehicleIndex"), int) else 0) == vidx for r in saved):
-                continue
+            if not target:
+                target = {
+                    "id": f"route_imp_{d_str}_{idx}",
+                    "routeNo": str(len(routes) + 1),
+                    "vehicleType": vtype,
+                    "vehicleIndex": 0,
+                    "distributor": "創新",
+                    "receiveDate": d_str,
+                    "customCapacity": "",
+                    "departTime": "",
+                    "arriveXiushui": "",
+                    "departXiushui": "",
+                    "arriveFirstStore": "",
+                    "returnDaduTime": "",
+                    "stackingDuration": "00:30",
+                    "unloadingDuration": "00:30",
+                    "manualOverrides": {},
+                    "stores": [],
+                }
+                routes.append(target)
 
-            def add(routes, d=d, w=w, it=it, vidx=vidx):
-                tpl = next((r for r in L.default_routes(d, w, new_cfg[w]) if r["vehicleType"] == it["label"] and r["vehicleIndex"] == vidx), None)
-                if not tpl:
-                    return routes
-                return routes + [dict(tpl, id=f"route_{it['label']}_{d}_{w}_v{vidx}_{int(time.time() * 1000)}", routeNo=str(len(routes) + 1))]
-            store.mutate_day(d, w, new_cfg[w], add, by=session["label"])
-    ss()["set_ver"] = ss().get("set_ver", 0) + 1
-    toast("已儲存設定並自動帶入大樹、佑全、正光三分頁！")
-    st.rerun()
+            tm = HISTORY_TIME_DATA.get(d_str, {}).get(vtype, {})
+            if tm.get("d"):
+                target["departTime"] = tm["d"]
+            if tm.get("a"):
+                target["arriveXiushui"] = tm["a"]
+            if tm.get("x"):
+                target["departXiushui"] = tm["x"]
+            if tm.get("r"):
+                target["returnDaduTime"] = tm["r"]
+
+            new_stores = []
+            times_found = []
+            for s_idx, s in enumerate(it["s"]):
+                arr_t = s[7] if len(s) > 7 else ""
+                if arr_t:
+                    times_found.append(arr_t)
+                basket = str(s[8]) if len(s) > 8 and s[8] else ""
+                new_stores.append({
+                    "id": f"st_imp_{d_str}_{it['p']}_{s_idx}",
+                    "name": s[0],
+                    "arriveTime": arr_t,
+                    "boxes": str(s[1]) if s[1] else "",
+                    "exposedBoxes": str(s[2]) if s[2] else "",
+                    "transferBoxes": str(s[3]) if s[3] else "",
+                    "otherBoxes": str(s[4]) if s[4] else "",
+                    "recycleTransfer": "",
+                    "recycleDoc": "",
+                    "recycleBasket": basket,
+                    "recycleBoxes": str(s[5]) if s[5] else "",
+                })
+            target["stores"] = new_stores
+            if times_found and not target.get("arriveFirstStore"):
+                target["arriveFirstStore"] = sorted(times_found)[0]
+            used_ids.add(target["id"])
+            imported_count += 1
+
+        # 套用當日對帳表運費與趟數
+        fr_info = FREIGHT_IMPORT_MAP.get(d_str)
+        if fr_info:
+            trips, unit_price = fr_info["trips"], fr_info["unitPrice"]
+            if len(routes) > trips:
+                active = [r for r in routes if any(safe_int(s.get("boxes")) > 0 for s in r.get("stores", []))]
+                routes = (active or routes)[:trips]
+            for r_i, r in enumerate(routes):
+                r["routeNo"] = str(r_i + 1)
+                r.setdefault("manualOverrides", {})["freight"] = str(unit_price if r_i < trips else 0)
+
+        save_daily_routes(d_str, wh, routes)
+    return imported_count
 
 
-# ====================================================================== 版面
-def main():
-    h1, h2, h3 = st.columns([4, 3, 2])
-    h1.markdown("## 🚚 日翊大肚倉醫藥配送")
-    cloud = store.kind == "cloud"
-    h2.markdown(f"<span class='chip {'chip-ok' if cloud else 'chip-warn'}'>{'☁ 雲端同步中' if cloud else '⚠ 本機模式（未設定雲端）'}</span>"
-                f"<span class='chip chip-n'>{session['label']}</span>", unsafe_allow_html=True)
-    with h3:
-        b1, b2 = st.columns(2)
-        if b1.button("🔄 更新", width="stretch"):
-            st.rerun()
-        if b2.button("登出", width="stretch"):
-            ss().session = None
-            ss().pop("nav", None)
-            st.query_params.clear()
-            st.rerun()
+# ==========================================
+# HTML5 觸控手寫簽名板元件（手機直握防誤觸）
+# ==========================================
+def render_touch_signature_pad(default_filename: str):
+    html_code = f"""
+    <div style="border:2px dashed #94a3b8;border-radius:14px;padding:10px;background:#ffffff;text-align:center;font-family:sans-serif;">
+      <div style="font-size:13px;color:#475569;margin-bottom:6px;font-weight:bold;">請在下方白框內用手指或滑鼠簽名</div>
+      <canvas id="sigCanvas" width="500" height="260" style="width:100%;max-width:500px;height:220px;border:1px solid #cbd5e1;border-radius:10px;touch-action:none;background:#fff;"></canvas>
+      <div style="margin-top:8px;display:flex;gap:8px;justify-content:center;">
+        <button onclick="clearPad()" style="padding:8px 16px;border-radius:8px;border:1px solid #fda4af;background:#fff1f2;color:#be123c;font-weight:bold;cursor:pointer;">清除重簽</button>
+        <button onclick="downloadSig()" style="padding:8px 18px;border-radius:8px;border:none;background:#0d9488;color:#ffffff;font-weight:bold;cursor:pointer;">下載簽名圖檔（再於下方選取上傳）</button>
+      </div>
+    </div>
+    <script>
+      const c = document.getElementById('sigCanvas');
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, c.width, c.height);
+      ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 3.5; ctx.lineCap = 'round';
+      let drawing = false;
+      function pos(e) {{
+        const r = c.getBoundingClientRect();
+        const t = e.touches ? e.touches[0] : e;
+        return {{ x: (t.clientX - r.left) * (c.width / r.width), y: (t.clientY - r.top) * (c.height / r.height) }};
+      }}
+      c.addEventListener('pointerdown', e => {{ drawing = true; const p = pos(e); ctx.beginPath(); ctx.moveTo(p.x, p.y); }});
+      c.addEventListener('pointermove', e => {{ if(!drawing) return; e.preventDefault(); const p = pos(e); ctx.lineTo(p.x, p.y); ctx.stroke(); }});
+      window.addEventListener('pointerup', () => {{ drawing = false; }});
+      function clearPad() {{ ctx.fillStyle = '#ffffff'; ctx.fillRect(0, 0, c.width, c.height); }}
+      function downloadSig() {{
+        const a = document.createElement('a');
+        a.href = c.toDataURL('image/png');
+        a.download = '{default_filename}';
+        a.click();
+      }}
+    </script>
+    """
+    components.html(html_code, height=315)
 
-    if "date" not in ss():
-        ss().date = pd.Timestamp(TODAY).date()
-    d1, d2 = st.columns([2, 3])
-    ss().date = d1.date_input("配送日（＝進貨日）", value=ss().date, key="date_input")
-    date_str = str(ss().date)
-    d2.markdown(f"<div class='big' style='padding-top:30px'>{L.slash(date_str)}（{L.weekday_label(date_str)}）</div>", unsafe_allow_html=True)
-    if d2.button("實際今日", key="today_btn"):
-        ss().date = pd.Timestamp(TODAY).date()
+
+# ==========================================
+# Streamlit 頁面設定與主介面
+# ==========================================
+st.set_page_config(page_title="醫藥配送彙整表 - 日翊大肚倉", page_icon="🚚", layout="wide")
+
+if "session" not in st.session_state:
+    st.session_state.session = None
+if "selected_date" not in st.session_state:
+    st.session_state.selected_date = get_today_str()
+
+# --- 未登入：顯示登入入口 ---
+if st.session_state.session is None:
+    st.markdown("<h2 style='text-align:center;margin-top:20px;'>📦 日翊大肚倉醫藥配送入口</h2>", unsafe_allow_html=True)
+    _, col_mid, _ = st.columns([1, 1.3, 1])
+    with col_mid:
+        with st.form("login_form"):
+            identity = st.selectbox("請選擇登入身份", LOGIN_IDENTITIES)
+            password = st.text_input("請輸入 3 碼登入密碼", type="password", max_chars=3, placeholder="例如 888 或 111")
+            submitted = st.form_submit_button("🔐 登入系統", use_container_width=True, type="primary")
+            if submitted:
+                sess = authenticate(identity, password)
+                if sess:
+                    st.session_state.session = sess
+                    st.rerun()
+                else:
+                    st.error("身份或密碼錯誤，請重新輸入！")
+    st.stop()
+
+# --- 已登入 ---
+session = st.session_state.session
+is_admin = session["role"] == "admin"
+allowed_warehouses = WAREHOUSES if is_admin else [session["warehouse"]]
+storage_info = init_storage()
+warehouse_configs, summary_headers = load_global_state()
+
+# 頂部狀態列
+top_c1, top_c2, top_c3, top_c4 = st.columns([3, 2, 2, 1.2])
+with top_c1:
+    st.markdown("### 🚚 醫藥配送彙整表 <span style='font-size:14px;color:#64748b;'>大肚倉醫藥物流管理系統</span>", unsafe_allow_html=True)
+with top_c2:
+    sync_badge = "🟢 Firebase 雲端同步中" if storage_info["mode"] == "firebase" else "🟢 伺服器共用資料庫同步中"
+    st.info(f"{sync_badge} ｜ 身份：**{session['label']}**")
+with top_c3:
+    picked_date = st.date_input("📅 配送日期（配送日＝進貨日）", value=datetime.strptime(st.session_state.selected_date, "%Y-%m-%d").date())
+    st.session_state.selected_date = picked_date.strftime("%Y-%m-%d")
+    selected_date = st.session_state.selected_date
+    _, weekday_label = get_weekday_info(selected_date)
+    st.caption(f"目前日期：{selected_date.replace('-', '/')} ({weekday_label})")
+with top_c4:
+    if st.button("🚪 登出", use_container_width=True):
+        st.session_state.session = None
         st.rerun()
 
-    if is_admin():
-        tabs = ["運務士專區", "配送彙整表", "手輸專區", "查詢區", "⚙ 設定"]
-        if "nav" not in ss():
-            ss().nav = "配送彙整表"
-        nav = st.radio("功能", tabs, horizontal=True, key="nav", label_visibility="collapsed")
+
+def filter_routes_for_session(routes: list):
+    if is_admin:
+        return routes
+    return [
+        r for r in routes
+        if r.get("vehicleType") == session["vehicleType"]
+        and int(r.get("vehicleIndex", 0)) == int(session["vehicleIndex"])
+    ]
+
+
+# 決定主分頁
+tab_names = ["📋 運務士專區"]
+if is_admin:
+    tab_names.extend(["✏️ 配送明細（手輸專區）", "📊 配送彙整表", "🔍 查詢區", "⚙️ 車輛與排程設定"])
+
+tabs = st.tabs(tab_names)
+
+# ============================================================
+# 分頁 1：運務士專區
+# ============================================================
+with tabs[0]:
+    drv_wh = st.radio("選擇倉別", allowed_warehouses, horizontal=True, index=allowed_warehouses.index("正光") if "正光" in allowed_warehouses else 0, key="drv_wh")
+    all_drv_routes = load_daily_routes(selected_date, drv_wh, warehouse_configs[drv_wh])
+    visible_drv_routes = filter_routes_for_session(all_drv_routes)
+
+    if not visible_drv_routes:
+        st.warning("當日預設不出車或尚無您的配送路線。若為管理者可至「配送彙整表 / 配送明細」新增路線。")
     else:
-        nav = "運務士專區"  # 運務士只顯示運務士專區
+        route_labels = [f"路線 {r['routeNo']}・{r['vehicleType']}" for r in visible_drv_routes]
+        sel_idx = st.selectbox("選擇操作路線", range(len(visible_drv_routes)), format_func=lambda i: route_labels[i], key="drv_route_sel")
+        cur_route = visible_drv_routes[sel_idx]
+        cur_metrics = compute_route_metrics(cur_route, warehouse_configs[drv_wh], drv_wh)
 
-    if nav == "運務士專區":
-        render_driver(date_str)
-    elif nav == "配送彙整表":
-        render_summary(date_str)
-    elif nav == "手輸專區":
-        render_manual(date_str)
-    elif nav == "查詢區":
-        render_query(date_str)
-    elif nav == "⚙ 設定":
-        render_settings(date_str)
+        st.markdown(
+            f"#### 🚛 {cur_route['vehicleType']}（路線 {cur_route['routeNo']}｜配送商：{cur_route.get('distributor', '-')}）"
+            f" — 實際 `{cur_metrics['actualBoxes']}` / `{cur_metrics['capacity']}` 箱（`{cur_metrics['loadRateStr']}`）"
+        )
+
+        # 行車時間登錄 + 「現在」按鈕
+        st.markdown("##### 1️⃣ 行車時間登錄（可輸入 4 碼如 `0830` 自動轉 `08:30`）")
+        t_fields = [("departTime", "出發時間")]
+        if not cur_metrics["isNormal"]:
+            t_fields.extend([("arriveXiushui", "至秀水"), ("departXiushui", "秀水出發")])
+        t_fields.extend([("arriveFirstStore", "至第一店時間"), ("returnDaduTime", "返回大肚倉")])
+
+        t_cols = st.columns(len(t_fields))
+        time_changed = False
+        for col_ui, (f_key, f_label) in zip(t_cols, t_fields):
+            with col_ui:
+                new_val = st.text_input(f_label, value=cur_route.get(f_key, ""), key=f"t_{selected_date}_{drv_wh}_{cur_route['id']}_{f_key}")
+                norm_val = normalize_time_input(new_val)
+                if norm_val != cur_route.get(f_key, ""):
+                    cur_route[f_key] = norm_val
+                    time_changed = True
+                if st.button(f"🕒 現在 ({f_label})", key=f"now_{selected_date}_{drv_wh}_{cur_route['id']}_{f_key}", use_container_width=True):
+                    cur_route[f_key] = get_now_hhmm()
+                    save_daily_routes(selected_date, drv_wh, all_drv_routes)
+                    st.rerun()
+        if time_changed:
+            save_daily_routes(selected_date, drv_wh, all_drv_routes)
+            st.rerun()
+
+        st.divider()
+        # 門市到店時間與箱數登錄
+        st.markdown("##### 2️⃣ 各藥局門市到店時間、箱數與回收登錄（回收不計入出貨箱數）")
+        for s_idx, st_item in enumerate(cur_metrics["computedStores"]):
+            raw_store = cur_route["stores"][s_idx]
+            with st.expander(f"🏥 {s_idx + 1}. {st_item['name'] or '（未填店名）'} ｜ 到店：{st_item['arriveTime'] or '--:--'} ｜ 合計：{st_item['rowTotal']} 箱 ｜ 回收：{st_item['recycleTotal']}", expanded=True):
+                c1, c2, c3 = st.columns([2, 1.5, 1])
+                with c1:
+                    nm = st.text_input("藥局店名", value=raw_store.get("name", ""), key=f"sn_{cur_route['id']}_{s_idx}")
+                with c2:
+                    at = normalize_time_input(st.text_input("到店時間", value=raw_store.get("arriveTime", ""), placeholder="0830", key=f"sa_{cur_route['id']}_{s_idx}"))
+                with c3:
+                    st.write("")
+                    st.write("")
+                    if st.button("🕒 現在到店", key=f"snow_{cur_route['id']}_{s_idx}", use_container_width=True):
+                        raw_store["arriveTime"] = get_now_hhmm()
+                        save_daily_routes(selected_date, drv_wh, all_drv_routes)
+                        st.rerun()
+
+                b_cols = st.columns(7)
+                bx = b_cols[0].number_input("箱數", min_value=0, value=safe_int(raw_store.get("boxes")), key=f"sb1_{cur_route['id']}_{s_idx}")
+                ex = b_cols[1].number_input("外露箱數", min_value=0, value=safe_int(raw_store.get("exposedBoxes")), key=f"sb2_{cur_route['id']}_{s_idx}")
+                tr = b_cols[2].number_input("調撥箱數", min_value=0, value=safe_int(raw_store.get("transferBoxes")), key=f"sb3_{cur_route['id']}_{s_idx}")
+                ot = b_cols[3].number_input("其他", min_value=0, value=safe_int(raw_store.get("otherBoxes")), key=f"sb4_{cur_route['id']}_{s_idx}")
+                rt = b_cols[4].number_input("回收-調撥", min_value=0, value=safe_int(raw_store.get("recycleTransfer")), key=f"sr1_{cur_route['id']}_{s_idx}")
+                rd = b_cols[5].number_input("回收-文件", min_value=0, value=safe_int(raw_store.get("recycleDoc")), key=f"sr2_{cur_route['id']}_{s_idx}")
+                rb = b_cols[6].number_input("回收-空籃", min_value=0, value=safe_int(raw_store.get("recycleBasket")), key=f"sr3_{cur_route['id']}_{s_idx}")
+
+                updated_tuple = (nm, at, str(bx or ""), str(ex or ""), str(tr or ""), str(ot or ""), str(rt or ""), str(rd or ""), str(rb or ""))
+                old_tuple = (
+                    raw_store.get("name", ""), raw_store.get("arriveTime", ""),
+                    str(safe_int(raw_store.get("boxes")) or ""), str(safe_int(raw_store.get("exposedBoxes")) or ""),
+                    str(safe_int(raw_store.get("transferBoxes")) or ""), str(safe_int(raw_store.get("otherBoxes")) or ""),
+                    str(safe_int(raw_store.get("recycleTransfer")) or ""), str(safe_int(raw_store.get("recycleDoc")) or ""),
+                    str(safe_int(raw_store.get("recycleBasket")) or ""),
+                )
+                if updated_tuple != old_tuple:
+                    raw_store["name"], raw_store["arriveTime"] = nm, at
+                    raw_store["boxes"] = str(bx) if bx else ""
+                    raw_store["exposedBoxes"] = str(ex) if ex else ""
+                    raw_store["transferBoxes"] = str(tr) if tr else ""
+                    raw_store["otherBoxes"] = str(ot) if ot else ""
+                    raw_store["recycleTransfer"] = str(rt) if rt else ""
+                    raw_store["recycleDoc"] = str(rd) if rd else ""
+                    raw_store["recycleBasket"] = str(rb) if rb else ""
+                    raw_store["recycleBoxes"] = str(rt + rd + rb) if (rt + rd + rb) > 0 else ""
+                    save_daily_routes(selected_date, drv_wh, all_drv_routes)
+                    st.rerun()
+
+        if st.button("➕ 新增藥局店名列", key="drv_add_store"):
+            cur_route["stores"].append({
+                "id": f"st_{int(time.time()*1000)}", "name": "", "arriveTime": "",
+                "boxes": "", "exposedBoxes": "", "transferBoxes": "", "otherBoxes": "",
+                "recycleTransfer": "", "recycleDoc": "", "recycleBasket": "", "recycleBoxes": "",
+            })
+            save_daily_routes(selected_date, drv_wh, all_drv_routes)
+            st.rerun()
+
+        st.divider()
+        # 拍照與線上簽名上傳
+        st.markdown("##### 3️⃣ 門市拍照、門市人員簽名與日翊人員簽名")
+        store_opts = ["日翊人員"] + [s.get("name") or f"門市{i+1}" for i, s in enumerate(cur_route["stores"])]
+        target_sign_store = st.selectbox("選擇拍照或簽名對象", store_opts, key="media_target_store")
+
+        m_col1, m_col2 = st.columns(2)
+        with m_col1:
+            st.markdown("**📷 拍照或選取照片上傳（自動壓縮同步）**")
+            cam_photo = st.camera_input("開啟相機拍照", key=f"cam_{selected_date}_{cur_route['id']}_{target_sign_store}")
+            if cam_photo is not None:
+                if st.button("⬆️ 儲存相機照片", key="save_cam_btn", type="primary"):
+                    save_media_item("photo", selected_date, drv_wh, cur_route["routeNo"], cur_route["vehicleType"], target_sign_store, cam_photo.getvalue())
+                    st.success(f"已上傳「{target_sign_store}」照片！")
+            up_files = st.file_uploader("或從手機相簿多選照片上傳", type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True, key=f"up_{selected_date}_{cur_route['id']}")
+            if up_files and st.button("⬆️ 批次上傳所選照片", key="save_batch_photo"):
+                for uf in up_files:
+                    save_media_item("photo", selected_date, drv_wh, cur_route["routeNo"], cur_route["vehicleType"], target_sign_store, uf.getvalue())
+                st.success(f"已成功上傳 {len(up_files)} 張照片！")
+
+        with m_col2:
+            st.markdown(f"**✍️ 線上觸控手寫簽名（目前對象：{target_sign_store}）**")
+            sig_fname = f"{selected_date}_{drv_wh}_{cur_route['vehicleType']}_路線{cur_route['routeNo']}_{target_sign_store}_簽名.png"
+            render_touch_signature_pad(sig_fname)
+            sig_up = st.file_uploader("選取剛下載的簽名檔或手寫簽名照片完成歸檔", type=["png", "jpg", "jpeg"], key=f"sigup_{selected_date}_{cur_route['id']}_{target_sign_store}")
+            if sig_up and st.button("✅ 確認儲存簽名", key="save_sig_btn", type="primary"):
+                save_media_item("signature", selected_date, drv_wh, cur_route["routeNo"], cur_route["vehicleType"], target_sign_store, sig_up.getvalue())
+                st.success(f"已儲存「{target_sign_store}」簽名！")
 
 
-main()
+# ============================================================
+# 以下為管理者（日翊 888）專屬分頁
+# ============================================================
+if is_admin:
+    # --------------------------------------------------------
+    # 分頁 2：配送明細（手輸專區 + 匯入歷史資料 / PDF）
+    # --------------------------------------------------------
+    with tabs[1]:
+        man_c1, man_c2, man_c3 = st.columns([2, 2, 2])
+        with man_c1:
+            man_wh = st.radio("倉別分頁", WAREHOUSES, horizontal=True, index=2, key="man_wh")
+        with man_c2:
+            if st.button("📥 一鍵匯入正光 10/16～12/12 歷史資料與運費", use_container_width=True):
+                cnt = run_history_import(overwrite=False)
+                st.success(f"匯入完成！共寫入 {cnt} 張歷史配送單並校正運費。")
+        with man_c3:
+            b1, b2 = st.columns(2)
+            if b1.button("➕ 新增常溫車"):
+                rts = load_daily_routes(selected_date, man_wh, warehouse_configs[man_wh])
+                rts.append({
+                    "id": f"route_norm_{int(time.time()*1000)}", "routeNo": str(len(rts) + 1),
+                    "vehicleType": "常溫車", "vehicleIndex": 0, "distributor": "創新", "receiveDate": selected_date,
+                    "customCapacity": "", "departTime": "", "arriveXiushui": "", "departXiushui": "",
+                    "arriveFirstStore": "", "returnDaduTime": "", "stackingDuration": "00:30", "unloadingDuration": "00:30",
+                    "manualOverrides": {}, "stores": get_scheduled_stores(selected_date, "常溫車", warehouse_configs[man_wh], "new"),
+                })
+                save_daily_routes(selected_date, man_wh, rts)
+                st.rerun()
+            if b2.button("➕ 新增GDP溫控車"):
+                rts = load_daily_routes(selected_date, man_wh, warehouse_configs[man_wh])
+                rts.append({
+                    "id": f"route_gdp_{int(time.time()*1000)}", "routeNo": str(len(rts) + 1),
+                    "vehicleType": "GDP溫控車", "vehicleIndex": 0, "distributor": "創新", "receiveDate": selected_date,
+                    "customCapacity": "", "departTime": "", "arriveXiushui": "", "departXiushui": "",
+                    "arriveFirstStore": "", "returnDaduTime": "", "stackingDuration": "00:30", "unloadingDuration": "00:30",
+                    "manualOverrides": {}, "stores": get_scheduled_stores(selected_date, "GDP溫控車", warehouse_configs[man_wh], "new"),
+                })
+                save_daily_routes(selected_date, man_wh, rts)
+                st.rerun()
+
+        # PDF 文字層快速解析匯入
+        with st.expander("📄 匯入新出貨單 PDF（自動解析文字層日期與各店箱數）"):
+            pdf_file = st.file_uploader("選擇出貨調撥配送確認表 PDF", type=["pdf"])
+            if pdf_file and PdfReader:
+                reader = PdfReader(pdf_file)
+                full_txt = "\n".join((p.extract_text() or "") for p in reader.pages)
+                st.text_area("PDF 解析文字預覽", value=full_txt[:1500] or "（此 PDF 為純影像掃描檔，請直接於下方表格手輸）", height=120)
+
+        man_routes = load_daily_routes(selected_date, man_wh, warehouse_configs[man_wh])
+        if not man_routes:
+            st.info("當日無預設出車路線，可點選右上方按鈕新增。")
+        for r_idx, route in enumerate(man_routes):
+            m = compute_route_metrics(route, warehouse_configs[man_wh], man_wh)
+            with st.container(border=True):
+                hc1, hc2 = st.columns([5, 1])
+                hc1.markdown(
+                    f"**路線 {route['routeNo']}｜{route['vehicleType']}** "
+                    f"（裝載率：`{m['actualBoxes']} / {m['capacity']}` 箱 `{m['loadRateStr']}` ｜ 合計工時：`{m['totalDurationStr']}` ｜ 運費：`{m['freight']:,}` 元）"
+                )
+                if hc2.button("🗑️ 刪除此路線", key=f"del_r_{route['id']}"):
+                    man_routes.pop(r_idx)
+                    for i, rr in enumerate(man_routes):
+                        rr["routeNo"] = str(i + 1)
+                    save_daily_routes(selected_date, man_wh, man_routes)
+                    st.rerun()
+
+                dist_opts = list(dict.fromkeys((warehouse_configs[man_wh].get("distributors") or []) + BASE_DISTRIBUTORS))
+                uc = st.columns(7)
+                new_vt = uc[0].selectbox("專車型", ["常溫車", "GDP溫控車"], index=0 if route["vehicleType"] == "常溫車" else 1, key=f"m_vt_{route['id']}")
+                new_ds = uc[1].selectbox("配送商", dist_opts, index=dist_opts.index(route["distributor"]) if route.get("distributor") in dist_opts else 0, key=f"m_ds_{route['id']}")
+                new_dp = normalize_time_input(uc[2].text_input("出發時間", value=route.get("departTime", ""), key=f"m_dp_{route['id']}"))
+                new_ax = normalize_time_input(uc[3].text_input("至秀水", value=route.get("arriveXiushui", ""), disabled=m["isNormal"], key=f"m_ax_{route['id']}"))
+                new_dx = normalize_time_input(uc[4].text_input("秀水出發", value=route.get("departXiushui", ""), disabled=m["isNormal"], key=f"m_dx_{route['id']}"))
+                new_af = normalize_time_input(uc[5].text_input("至第一店", value=route.get("arriveFirstStore", ""), key=f"m_af_{route['id']}"))
+                new_rd = normalize_time_input(uc[6].text_input("返回大肚倉", value=route.get("returnDaduTime", ""), key=f"m_rd_{route['id']}"))
+
+                df_stores = pd.DataFrame([
+                    {
+                        "藥局店名": s.get("name", ""),
+                        "到店時間": s.get("arriveTime", ""),
+                        "箱數": safe_int(s.get("boxes")),
+                        "外露箱數": safe_int(s.get("exposedBoxes")),
+                        "調撥箱數": safe_int(s.get("transferBoxes")),
+                        "其他": safe_int(s.get("otherBoxes")),
+                        "回收-調撥": safe_int(s.get("recycleTransfer")),
+                        "回收-文件": safe_int(s.get("recycleDoc")),
+                        "回收-空籃": safe_int(s.get("recycleBasket")),
+                    }
+                    for s in route.get("stores", [])
+                ])
+
+                edited_df = st.data_editor(
+                    df_stores,
+                    num_rows="dynamic",
+                    use_container_width=True,
+                    key=f"editor_{selected_date}_{man_wh}_{route['id']}",
+                )
+
+                if st.button(f"💾 儲存路線 {route['routeNo']} 明細", key=f"save_man_{route['id']}", type="primary"):
+                    route["vehicleType"] = new_vt
+                    route["distributor"] = new_ds
+                    route["departTime"] = new_dp
+                    route["arriveXiushui"] = new_ax
+                    route["departXiushui"] = new_dx
+                    route["arriveFirstStore"] = new_af
+                    route["returnDaduTime"] = new_rd
+                    next_stores = []
+                    for idx_r, row_s in edited_df.iterrows():
+                        rt_v = safe_int(row_s.get("回收-調撥"))
+                        rd_v = safe_int(row_s.get("回收-文件"))
+                        rb_v = safe_int(row_s.get("回收-空籃"))
+                        next_stores.append({
+                            "id": f"st_{route['id']}_{idx_r}",
+                            "name": str(row_s.get("藥局店名") or "").strip(),
+                            "arriveTime": normalize_time_input(row_s.get("到店時間") or ""),
+                            "boxes": str(safe_int(row_s.get("箱數")) or ""),
+                            "exposedBoxes": str(safe_int(row_s.get("外露箱數")) or ""),
+                            "transferBoxes": str(safe_int(row_s.get("調撥箱數")) or ""),
+                            "otherBoxes": str(safe_int(row_s.get("其他")) or ""),
+                            "recycleTransfer": str(rt_v or ""),
+                            "recycleDoc": str(rd_v or ""),
+                            "recycleBasket": str(rb_v or ""),
+                            "recycleBoxes": str((rt_v + rd_v + rb_v) or ""),
+                        })
+                    route["stores"] = next_stores
+                    save_daily_routes(selected_date, man_wh, man_routes)
+                    st.success(f"路線 {route['routeNo']} 已儲存同步！")
+                    st.rerun()
+
+    # --------------------------------------------------------
+    # 分頁 3：配送彙整表（18 欄 + 一鍵生成回報文字與 PNG 圖檔）
+    # --------------------------------------------------------
+    with tabs[2]:
+        sum_wh = st.radio("倉別分頁", WAREHOUSES, horizontal=True, index=2, key="sum_wh")
+        sum_routes = load_daily_routes(selected_date, sum_wh, warehouse_configs[sum_wh])
+        computed_list = [(r, compute_route_metrics(r, warehouse_configs[sum_wh], sum_wh)) for r in sum_routes]
+
+        if not computed_list:
+            st.info("當日尚無配送路線。")
+        else:
+            rows_summary = []
+            for r, m in computed_list:
+                rows_summary.append({
+                    summary_headers["routeNo"]: r["routeNo"],
+                    summary_headers["vehicleType"]: r["vehicleType"],
+                    summary_headers["distributor"]: r.get("distributor", ""),
+                    summary_headers["capacity"]: m["capacity"],
+                    summary_headers["actualBoxes"]: m["actualBoxes"],
+                    summary_headers["loadRate"]: m["loadRateStr"],
+                    summary_headers["firstStoreTime"]: m["firstStoreTime"] or "--:--",
+                    summary_headers["lastStoreTime"]: m["lastStoreTime"] or "--:--",
+                    summary_headers["workDuration"]: m["workDurationStr"],
+                    summary_headers["stackingDuration"]: m["stackingStr"],
+                    summary_headers["toFirstStoreDuration"]: m["toFirstStoreStr"] if m["isNormal"] else "-",
+                    summary_headers["toXiushuiDuration"]: "-" if m["isNormal"] else m["toXiushuiStr"],
+                    summary_headers["xiushuiToFirstDuration"]: "-" if m["isNormal"] else m["xiushuiToFirstStr"],
+                    summary_headers["returnDaduDuration"]: m["returnDaduStr"],
+                    summary_headers["unloadingDuration"]: m["unloadingStr"],
+                    summary_headers["totalDuration"]: m["totalDurationStr"],
+                    summary_headers["mileage"]: round(m["mileage"], 1),
+                    summary_headers["freight"]: m["freight"],
+                })
+            st.dataframe(pd.DataFrame(rows_summary), use_container_width=True, hide_index=True)
+
+            tot_cap = sum(m["capacity"] for _, m in computed_list)
+            tot_act = sum(m["actualBoxes"] for _, m in computed_list)
+            tot_rate = f"{(tot_act / tot_cap * 100):.1f}%" if tot_cap > 0 else "0.0%"
+            tot_work = format_minutes_to_hhmm(sum(m["workDurationMin"] for _, m in computed_list))
+            tot_dur = format_minutes_to_hhmm(sum(m["totalDurationMin"] for _, m in computed_list))
+            tot_km = round(sum(m["mileage"] for _, m in computed_list), 1)
+            tot_fr = sum(m["freight"] for _, m in computed_list)
+
+            mc = st.columns(6)
+            mc[0].metric("總車型箱數", f"{tot_cap} 箱")
+            mc[1].metric("總實際箱數", f"{tot_act} 箱")
+            mc[2].metric("平均裝載率", tot_rate)
+            mc[3].metric("合計總工時", tot_dur, f"作業工時 {tot_work}")
+            mc[4].metric("總出返廠里程", f"{tot_km} km")
+            mc[5].metric("當日總運費", f"{tot_fr:,} 元")
+
+            # 手動微調里程/運費/爆量
+            with st.expander("🔧 手動微調單一路線（實際箱數／里程／運費／爆量加成）"):
+                for r, m in computed_list:
+                    ov = r.setdefault("manualOverrides", {})
+                    oc = st.columns(5)
+                    oc[0].markdown(f"**路線 {r['routeNo']} ({r['vehicleType']})**")
+                    n_ab = oc[1].text_input("覆寫實際箱數(空白=自動)", value=str(ov.get("actualBoxes", "")), key=f"ov_ab_{r['id']}")
+                    n_km = oc[2].text_input(f"覆寫里程(自動 {m['autoMileage']} km)", value=str(ov.get("mileage", "")), key=f"ov_km_{r['id']}")
+                    n_fr = oc[3].text_input(f"覆寫運費(自動 {m['autoFreight']} 元)", value=str(ov.get("freight", "")), key=f"ov_fr_{r['id']}")
+                    n_ol = oc[4].checkbox("手動爆量加計", value=bool(ov.get("manualOverload", False)), key=f"ov_ol_{r['id']}")
+                    if (n_ab, n_km, n_fr, n_ol) != (str(ov.get("actualBoxes", "")), str(ov.get("mileage", "")), str(ov.get("freight", "")), bool(ov.get("manualOverload", False))):
+                        ov["actualBoxes"], ov["mileage"], ov["freight"], ov["manualOverload"] = n_ab.strip(), n_km.strip(), n_fr.strip(), n_ol
+                        save_daily_routes(selected_date, sum_wh, sum_routes)
+                        st.rerun()
+
+            # 一鍵生成回報文字與圖片
+            st.divider()
+            st.markdown("##### 📲 一鍵生成大肚運務課醫藥配送回報（LINE 文字 ＋ 三欄式回報圖片）")
+            rep_txt = build_daily_report_text(selected_date, computed_list)
+            rc1, rc2 = st.columns([1.2, 1.5])
+            with rc1:
+                edited_rep = st.text_area("回報文字（可直接複製貼上 LINE，或修改後產生圖片）", value=rep_txt, height=320)
+            with rc2:
+                png_bytes = render_report_image_bytes(edited_rep)
+                st.image(png_bytes, caption="回報圖片預覽", use_container_width=True)
+                st.download_button(
+                    "⬇️ 下載回報圖片 (.png)",
+                    data=png_bytes,
+                    file_name=f"{selected_date}_大肚運務課醫藥配送回報.png",
+                    mime="image/png",
+                    type="primary",
+                    use_container_width=True,
+                )
+
+        with st.expander("✏️ 手動修改「配送彙整表」18 個欄位標題"):
+            h_cols = st.columns(3)
+            new_headers = dict(summary_headers)
+            for idx, hk in enumerate(SUMMARY_HEADER_KEYS):
+                new_headers[hk] = h_cols[idx % 3].text_input(f"欄位 {idx+1} ({DEFAULT_SUMMARY_HEADERS[hk]})", value=summary_headers.get(hk, DEFAULT_SUMMARY_HEADERS[hk]), key=f"hdr_{hk}")
+            if st.button("💾 儲存自訂表格標題"):
+                save_global_state(warehouse_configs, new_headers)
+                st.success("標題已更新！")
+                st.rerun()
+
+    # --------------------------------------------------------
+    # 分頁 4：查詢區（日/月彙整 + Excel .xlsx 下載 + 照片簽名查詢）
+    # --------------------------------------------------------
+    with tabs[3]:
+        qc = st.columns(6)
+        q_start = qc[0].date_input("起始日期", value=date.today() - timedelta(days=30), key="q_s").strftime("%Y-%m-%d")
+        q_end = qc[1].date_input("結束日期", value=date.today(), key="q_e").strftime("%Y-%m-%d")
+        q_gran = qc[2].selectbox("日別", ["日", "月"])
+        q_vt = qc[3].selectbox("車型項目", ["全選", "常溫車", "GDP溫控車"])
+        q_wh = qc[4].selectbox("倉別", ["全選"] + WAREHOUSES)
+        all_dists = list(dict.fromkeys(BASE_DISTRIBUTORS + [d for w in WAREHOUSES for d in warehouse_configs[w].get("distributors", [])]))
+        q_dist = qc[5].selectbox("配送商", ["全選"] + all_dists)
+
+        candidate_dates = set(list_saved_dates()) | {selected_date}
+        target_dates = sorted(d for d in candidate_dates if q_start <= d <= q_end)
+        target_whs = WAREHOUSES if q_wh == "全選" else [q_wh]
+
+        flat_rows = []
+        for d_str in target_dates:
+            for wh in target_whs:
+                rts = load_daily_routes(d_str, wh, warehouse_configs[wh])
+                for r in rts:
+                    if q_vt != "全選" and r.get("vehicleType") != q_vt:
+                        continue
+                    if q_dist != "全選" and r.get("distributor") != q_dist:
+                        continue
+                    m = compute_route_metrics(r, warehouse_configs[wh], wh)
+                    flat_rows.append({
+                        "配送日": d_str.replace("-", "/"),
+                        "月份": d_str[:7].replace("-", "/"),
+                        "進貨日": (r.get("receiveDate") or d_str).replace("-", "/"),
+                        "倉別": wh,
+                        "路線": r["routeNo"],
+                        "車型": r["vehicleType"],
+                        "車牌": m["vehicleMeta"].get("plate") or "-",
+                        "運務士": m["vehicleMeta"].get("driver") or "-",
+                        "配送商": r.get("distributor") or "-",
+                        "車型箱數": m["capacity"],
+                        "實際箱數": m["actualBoxes"],
+                        "裝載率": m["loadRateStr"],
+                        "首店時間": m["firstStoreTime"] or "--:--",
+                        "末店時間": m["lastStoreTime"] or "--:--",
+                        "作業工時(分)": m["workDurationMin"],
+                        "作業工時": m["workDurationStr"],
+                        "合計工時(分)": m["totalDurationMin"],
+                        "合計工時": m["totalDurationStr"],
+                        "里程(km)": round(m["mileage"], 1),
+                        "運費(元)": m["freight"],
+                    })
+
+        if q_gran == "月" and flat_rows:
+            df_raw = pd.DataFrame(flat_rows)
+            grouped = []
+            for (mk, wh, vt, ds), grp in df_raw.groupby(["月份", "倉別", "車型", "配送商"]):
+                cap_s = int(grp["車型箱數"].sum())
+                act_s = int(grp["實際箱數"].sum())
+                grouped.append({
+                    "配送日": f"{mk} (月計)",
+                    "倉別": wh,
+                    "路線": f"共 {len(grp)} 趟",
+                    "車型": vt,
+                    "配送商": ds,
+                    "車型箱數": cap_s,
+                    "實際箱數": act_s,
+                    "裝載率": f"{(act_s / cap_s * 100):.1f}%" if cap_s > 0 else "0.0%",
+                    "作業工時": format_minutes_to_hhmm(int(grp["作業工時(分)"].sum())),
+                    "合計工時": format_minutes_to_hhmm(int(grp["合計工時(分)"].sum())),
+                    "里程(km)": round(float(grp["里程(km)"].sum()), 1),
+                    "運費(元)": int(grp["運費(元)"].sum()),
+                })
+            df_show = pd.DataFrame(grouped)
+        else:
+            df_show = pd.DataFrame(flat_rows).drop(columns=["月份", "作業工時(分)", "合計工時(分)"], errors="ignore")
+
+        st.markdown(f"#### 查詢結果（共 `{len(df_show)}` 筆）")
+        if not df_show.empty:
+            st.dataframe(df_show, use_container_width=True, hide_index=True)
+            xlsx_data = build_xlsx_bytes(f"醫藥配送查詢報表（{q_start} ~ {q_end}）", df_show)
+            st.download_button(
+                "📥 下載 EXCEL 報表 (.xlsx)",
+                data=xlsx_data,
+                file_name=f"醫藥配送彙整報表_{q_start}_{q_end}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                type="primary",
+            )
+        else:
+            st.info("查無符合條件的配送資料。")
+
+        st.divider()
+        st.markdown("#### 🖼️ 照片與簽名查詢")
+        media_list = query_media_items(q_start, q_end, q_wh, q_vt)
+        if not media_list:
+            st.caption("此區間尚無上傳的照片或簽名。")
+        else:
+            m_grid = st.columns(4)
+            for idx_m, item in enumerate(media_list):
+                with m_grid[idx_m % 4]:
+                    img_bytes = base64.b64decode(item["dataB64"])
+                    tag = "✍️ 簽名" if item["kind"] == "signature" else "📷 照片"
+                    st.image(img_bytes, caption=f"{tag}｜{item['dateStr']} {item['warehouse']} {item['storeName']}", use_container_width=True)
+                    ext = "png" if item["kind"] == "signature" else "jpg"
+                    st.download_button("下載", data=img_bytes, file_name=f"{item['dateStr']}_{item['warehouse']}_{item['storeName']}.{ext}", key=f"dl_{item['id']}")
+                    if st.button("刪除", key=f"delm_{item['id']}"):
+                        delete_media_item(item["id"])
+                        st.rerun()
+
+    # --------------------------------------------------------
+    # 分頁 5：車輛與排程設定
+    # --------------------------------------------------------
+    with tabs[4]:
+        cfg_wh = st.radio("選擇設定倉別", WAREHOUSES, horizontal=True, index=2, key="cfg_wh")
+        cur_cfg = copy.deepcopy(warehouse_configs[cfg_wh])
+
+        st.markdown(f"#### 🚛 {cfg_wh}倉 — 常溫車與 GDP 溫控車設定")
+        for v_key, v_title in [("normalVehicles", "常溫車清單"), ("gdpVehicles", "GDP溫控車清單")]:
+            st.markdown(f"**{v_title}**")
+            v_df = pd.DataFrame(cur_cfg.get(v_key, []))
+            if v_df.empty:
+                v_df = pd.DataFrame([{"plate": "", "driver": "", "tonnage": "", "capacity": "", "freight": "", "startDate": ""}])
+            cols_order = [c for c in ["plate", "driver", "tonnage", "capacity", "freight", "startDate"] if c in v_df.columns]
+            edited_v = st.data_editor(
+                v_df[cols_order],
+                column_config={
+                    "plate": "車牌", "driver": "運務士", "tonnage": "車型噸數",
+                    "capacity": "總裝載數(箱)", "freight": "單趟運費(元)", "startDate": "開始日期(YYYY-MM-DD，空白=一直有效)"
+                },
+                num_rows="dynamic",
+                use_container_width=True,
+                key=f"cfg_{cfg_wh}_{v_key}",
+            )
+            cur_cfg[v_key] = [
+                {"id": f"{cfg_wh}_{v_key}_{i}", **{k: str(row.get(k, "") or "") for k in ["plate", "driver", "tonnage", "capacity", "freight", "startDate"]}}
+                for i, row in edited_v.iterrows()
+            ]
+
+        st.markdown("#### 📅 排程店名與預設工時設定")
+        for r_i, rule in enumerate(cur_cfg.get("scheduleRules", [])):
+            rc1, rc2, rc3 = st.columns([2, 1.2, 4])
+            rule["label"] = rc1.text_input("排程名稱", value=rule.get("label", ""), key=f"rl_{cfg_wh}_{r_i}")
+            rule["vehicleType"] = rc2.selectbox("車型", ["常溫車", "GDP溫控車"], index=0 if rule.get("vehicleType") == "常溫車" else 1, key=f"rv_{cfg_wh}_{r_i}")
+            rule["storesText"] = rc3.text_input("藥局店名（以頓號「、」分隔）", value=rule.get("storesText", ""), key=f"rs_{cfg_wh}_{r_i}")
+
+        dc1, dc2, dc3 = st.columns(3)
+        dist_str = dc1.text_input("配送商清單（以頓號「、」分隔）", value="、".join(cur_cfg.get("distributors", [])), key=f"cd_{cfg_wh}")
+        cur_cfg["distributors"] = parse_store_list_text(dist_str)
+        cur_cfg["defaultStacking"] = normalize_time_input(dc2.text_input("預設疊貨工時", value=cur_cfg.get("defaultStacking", "00:30"), key=f"cs_{cfg_wh}"))
+        cur_cfg["defaultUnloading"] = normalize_time_input(dc3.text_input("預設下貨工時", value=cur_cfg.get("defaultUnloading", "00:30"), key=f"cu_{cfg_wh}"))
+        cur_cfg["storeCoords"] = st.text_area("門市精準座標（選填，每行一間：`店名=緯度,經度`）", value=cur_cfg.get("storeCoords", ""), height=90, key=f"cc_{cfg_wh}")
+
+        if st.button(f"💾 儲存「{cfg_wh}」倉設定並同步", type="primary"):
+            warehouse_configs[cfg_wh] = cur_cfg
+            save_global_state(warehouse_configs, summary_headers)
+            st.success(f"已儲存「{cfg_wh}」倉設定！")
+            st.rerun()
