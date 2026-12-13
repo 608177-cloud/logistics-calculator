@@ -1,53 +1,54 @@
-# 日翊大肚倉醫藥配送系統（Streamlit 版）
+# 日翊大肚倉醫藥配送入口（Python 版）
 
-由原 React／Firebase 版移植，**功能、計算公式、密碼權限都相同**，可放 GitHub、部署到 Streamlit Community Cloud。
+Gemini 版的全部畫面與功能，登入、權限、資料儲存與多人同步改由 Python 伺服器處理。
 
-## 功能對照
-| 項目 | 說明 |
+## 檔案說明
+| 路徑 | 內容 |
 |---|---|
-| 登入 | 日翊 888｜正光 常溫 111～119／GDP 211～219｜大樹 311～319／411～419｜佑全 511～519／611～619；手機點密碼欄跳數字鍵盤 |
-| 運務士登入 | 只顯示「運務士專區」，且只看到自己那台車的路線 |
-| ① 時間與箱數 | 常溫／GDP 版面不同；儲存後同步手輸專區；第一家店填「到店時間」→ 自動帶入「至第一店時間」 |
-| ② 拍照上傳 | 每間門市各自拍照／多選上傳，自動縮小到最長邊 1280 像素並存雲端，記錄店名 |
-| ③ 門市簽名 | 手指簽名（iPhone／Android 觸控），可「刪除重簽」；常溫與 GDP 路線各自獨立，同店名不衝突 |
-| 配送彙整表 | 18 欄、當日總計、可改欄位（清空＝恢復自動計算）、新增／刪除路線 |
-| 手輸專區 | 含「回收」欄（不計入合計箱數）、專車型／配送商／進貨日、套用排程店名 |
-| 查詢區 | 日／月彙整、下載 Excel；照片與簽名依門市、車型篩選，可單張或整批 ZIP 下載 |
-| 設定（日翊） | 車輛與排程、**新增專車儲存時詢問開始日期**（之前不出車、之後自動帶入）、18 個欄位標題 |
-| 雲端同步 | Firestore；多人同時存檔用「交易」，只改自己改的路線／格子，不會互相覆蓋 |
+| `main.py` | Python 伺服器（API） |
+| `backend/` | 密碼與權限、資料庫（SQLite / Firestore）、登入後下發的營運資料 |
+| `static/` | 已建置好的網頁，部署時不需要 Node |
+| `frontend/` | 畫面原始碼（原 Gemini 程式＋轉接層），改畫面時才需要 |
+| `tests/` | 瀏覽器自動測試 |
 
-## 一、放上 GitHub
-```bash
-cd pharma
-git init && git add . && git commit -m "pharma delivery streamlit"
-git branch -M main
-git remote add origin https://github.com/<你的帳號>/<repo名稱>.git
-git push -u origin main
+注意：畫面本身仍是網頁程式（JavaScript）。要改畫面：改 `frontend/App.original.jsx` 後執行 `npm install && npm run build`。
+`backend/private_data.json` 與 `frontend/App.original.jsx` 含司機姓名、車牌、運費，程式庫請設為**私有**。
+
+## 在自己電腦試用
 ```
-`.streamlit/secrets.toml` 已在 `.gitignore`，**不會**被上傳（內含金鑰，請勿手動加入）。
-
-## 二、準備 Firestore 金鑰（沿用原 Firebase 專案即可，資料路徑相同，舊資料直接看得到）
-1. Firebase 主控台 → ⚙ 專案設定 → **服務帳戶** → 「產生新的私密金鑰」，下載 JSON。
-2. Firestore Database 需已建立（原 React 版用的就是）。
-3. 打開 `.streamlit/secrets.toml.example`，照格式把 JSON 內容填成 `[firebase]` 各欄位。
-
-## 三、部署到 Streamlit Community Cloud
-1. 到 https://share.streamlit.io → **Create app** → 選剛剛的 GitHub repo、分支 `main`、主程式 `app.py`。
-2. **Advanced settings → Secrets** 貼上第二步填好的內容（含 `[firebase]`、`app_id`、`app_secret`）。
-3. Deploy。完成後把網址傳給運務士；手機請用 **Safari 或 Chrome** 開啟（不要在 LINE 內開），首次拍照按「允許」。
-
-> 沒設定 Secrets 時會進「本機模式」（資料只存在伺服器暫存檔，重開機會消失、也不會多人同步），畫面上方會以紅色標示。
-
-## 本機試跑
-```bash
 pip install -r requirements.txt
-streamlit run app.py
-python -m pytest -q tests        # 自動測試
+python main.py
 ```
+瀏覽器開 http://localhost:8080 ，資料存在 `data/pharma.db`。
+同一網路的手機可連 `http://電腦IP:8080`（此方式沒有加密，只適合試用）。
 
-## 使用上和 React 版不同的地方
-- 畫面不會即時跳動：別人存檔後，按右上角「🔄 更新」或任何操作就會看到最新資料。
-- 表格（箱數、彙整表）改成「改好後按儲存」，不是每打一個字就寫雲端。
-- 重新整理網頁免重新登入（網址帶簽章）；按「登出」會清除。
-- 若不再使用 React 版，可把 `firestore.rules`（全部拒絕）發佈到 Firebase，避免有人用網頁金鑰直連資料庫。**React 版仍在使用時請勿發佈。**
-- 里程：先以直線估算，背景向 OSRM 查實際道路里程，查到後存雲端、之後不重查；門市座標可在「設定」維護。
+## 部署到 Google Cloud Run
+先把 `專案ID` 換成您的 GCP 專案（需已啟用計費）。
+```
+gcloud config set project 專案ID
+gcloud services enable run.googleapis.com firestore.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com
+gcloud firestore databases create --location=asia-east1        # 專案已有資料庫可略過
+
+gcloud iam service-accounts create pharma-run
+gcloud projects add-iam-policy-binding 專案ID \
+  --member=serviceAccount:pharma-run@專案ID.iam.gserviceaccount.com --role=roles/datastore.user
+
+gcloud run deploy pharma-delivery --source . --region asia-east1 \
+  --service-account pharma-run@專案ID.iam.gserviceaccount.com \
+  --allow-unauthenticated --max-instances=1 --concurrency=200 --memory=1Gi \
+  --set-env-vars SECRET_KEY=$(python -c "import secrets;print(secrets.token_hex(32))")
+```
+完成後畫面會顯示網址，手機直接開啟即可。
+
+**`--max-instances=1` 不可拿掉**：多人同步依靠單一主機的記憶體索引，多台會造成資料看起來不一致。
+更新版本時請避開出車時段，新舊版本交接的幾秒內可能短暫不同步。
+
+## 密碼
+預設與原版相同。可用環境變數修改（必須是 3 碼數字，因為登入畫面限制 3 碼）：
+`ADMIN_PASSWORD`、`PWD_ZG_NORMAL`、`PWD_ZG_GDP`、`PWD_DS_NORMAL`、`PWD_DS_GDP`、`PWD_YQ_NORMAL`、`PWD_YQ_GDP`
+（倉別為「第一台車」的密碼，第 2~9 台依序 +1）。
+3 碼密碼放在公開網址上很弱，系統已限制嘗試次數，但建議盡快改為較長密碼或加上公司帳號驗證。
+
+## 舊資料
+Gemini 環境裡已經輸入的資料存在 Gemini 的 Firebase，不會自動搬過來。
+10/16～12/12 歷史資料可用「配送明細 → 匯入歷史資料」重新載入。

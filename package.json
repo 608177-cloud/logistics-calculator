@@ -1,0 +1,15 @@
+{
+  "private": true,
+  "scripts": {
+    "build": "python3 frontend/patch.py && esbuild frontend/entry.jsx --bundle --minify --charset=utf8 --target=es2019,safari14 --define:process.env.NODE_ENV=\\\"production\\\" --alias:firebase/app=./frontend/firebase-shim.js --alias:firebase/auth=./frontend/firebase-shim.js --alias:firebase/firestore=./frontend/firebase-shim.js --outfile=static/app.js && tailwindcss -c frontend/tailwind.config.js -i frontend/styles.css -o static/app.css --minify"
+  },
+  "devDependencies": {
+    "esbuild": "0.24.2",
+    "lucide-react": "0.460.0",
+    "pdfjs-dist": "3.11.174",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "tailwindcss": "3.4.19",
+    "tesseract.js": "5.1.1"
+  }
+}
